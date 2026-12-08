@@ -1,0 +1,20 @@
+// Base declarative system state for Conchy OS (Void Linux / runit).
+// Package defaults live in /usr/share/conchy/system/*.kdl; local admin
+// overrides go into /etc/conchy/system.d/*.kdl.
+
+service "dbus" enabled=true
+service "polkitd" enabled=true
+service "seatd" enabled=true
+service "greetd" enabled=true
+service "NetworkManager" enabled=true
+service "chronyd" enabled=true
+
+user-groups "_greeter" add="video,input,_seatd"
+
+greetd {
+    vt 7
+    default-command "conchy-wm --greeter -- conchy-greet"
+    default-user "_greeter"
+}
+
+xbps-repo "10-conchy" url="https://conchy-os.github.io/conchy-packages/x86_64"

@@ -1,0 +1,668 @@
+//! Module appliers for declarative Conchy OS system state.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+
+use crate::init::select_backend;
+use crate::kdl_state::{
+    GreetdState, KernelParam, SystemState, collect_state_files, load_merged_state,
+};
+use crate::{ApplyOptions, ApplyReport, ChangeRecord};
+
+const HEADER: &str = "# Managed by conchy-system; edit /etc/conchy/system.d/*.kdl instead.\n";
+
+/// Loads desired state for `opts` and applies (or dry-runs) every module idempotently.
+pub fn run_apply(opts: &ApplyOptions) -> Result<ApplyReport> {
+    let files = collect_state_files(&opts.system_dir, &opts.override_dir, &opts.extra_files)?;
+    let state = load_merged_state(&files)?;
+    let backend = select_backend(&opts.root, opts.init);
+
+    let mut report = ApplyReport {
+        dry_run: opts.dry_run,
+        init_backend: backend.name().to_string(),
+        source_files: files.iter().map(|p| p.display().to_string()).collect(),
+        ..Default::default()
+    };
+
+    for (svc, enabled) in &state.services {
+        if let Some(rec) = backend.reconcile_service(
+            &opts.root,
+            svc,
+            *enabled,
+            opts.dry_run,
+            opts.no_live_commands,
+        )? {
+            report.changes.push(rec);
+        }
+    }
+
+    apply_groups(&state, opts, &mut report)?;
+    apply_sysctl(&state, opts, &mut report)?;
+    apply_udev(&state, opts, &mut report)?;
+    apply_modprobe(&state, opts, &mut report)?;
+    apply_kernel_cmdline(&state, opts, &mut report)?;
+    apply_snapper(&state, opts, &mut report)?;
+    apply_greetd(&state, opts, &mut report)?;
+    apply_binfmt(&state, opts, &mut report)?;
+    apply_xbps_repos(&state, opts, &mut report)?;
+
+    Ok(report)
+}
+
+fn write_if_changed(
+    path: &Path,
+    expected: &str,
+    module: &str,
+    summary: String,
+    dry_run: bool,
+    report: &mut ApplyReport,
+) -> Result<bool> {
+    let current = fs::read_to_string(path).ok();
+    if current.as_deref() == Some(expected) {
+        return Ok(false);
+    }
+    if !dry_run {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+        fs::write(path, expected).with_context(|| format!("failed to write {}", path.display()))?;
+    }
+    report.changes.push(ChangeRecord {
+        module: module.to_string(),
+        target: path.display().to_string(),
+        summary,
+        applied: !dry_run,
+    });
+    Ok(true)
+}
+
+fn remove_if_present(
+    path: &Path,
+    module: &str,
+    summary: String,
+    dry_run: bool,
+    report: &mut ApplyReport,
+) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    if !dry_run {
+        fs::remove_file(path).with_context(|| format!("failed to remove {}", path.display()))?;
+    }
+    report.changes.push(ChangeRecord {
+        module: module.to_string(),
+        target: path.display().to_string(),
+        summary,
+        applied: !dry_run,
+    });
+    Ok(true)
+}
+
+fn apply_groups(state: &SystemState, opts: &ApplyOptions, report: &mut ApplyReport) -> Result<()> {
+    if state.ensure_groups.is_empty() && state.user_groups.is_empty() {
+        return Ok(());
+    }
+    let group_file = opts.root.join("etc/group");
+    let passwd_file = opts.root.join("etc/passwd");
+    let group_raw = fs::read_to_string(&group_file).unwrap_or_default();
+    let passwd_raw = fs::read_to_string(&passwd_file).unwrap_or_default();
+    let existing_users: BTreeSet<&str> = passwd_raw
+        .lines()
+        .filter_map(|l| l.split(':').next())
+        .collect();
+
+    let mut groups = parse_group_file(&group_raw);
+
+    for (grp, gid) in &state.ensure_groups {
+        if groups.contains_key(grp) {
+            continue;
+        }
+        let target_gid = gid.unwrap_or_else(|| next_free_gid(&groups));
+        groups.insert(
+            grp.clone(),
+            GroupEntry {
+                gid: target_gid,
+                members: BTreeSet::new(),
+            },
+        );
+        if !opts.dry_run && !opts.no_live_commands {
+            let mut cmd = Command::new("groupadd");
+            if opts.root != Path::new("/") {
+                cmd.arg("-R").arg(&opts.root);
+            }
+            if let Some(g) = gid {
+                cmd.arg("-g").arg(g.to_string());
+            }
+            let _ = cmd.arg(grp).status();
+        }
+        report.changes.push(ChangeRecord {
+            module: "groups".into(),
+            target: group_file.display().to_string(),
+            summary: format!("ensure group '{grp}'"),
+            applied: !opts.dry_run,
+        });
+    }
+
+    let mut edited_offline = false;
+    for (user, desired_groups) in &state.user_groups {
+        if !existing_users.contains(user.as_str()) {
+            continue;
+        }
+        let mut missing = Vec::new();
+        for grp in desired_groups {
+            if let Some(entry) = groups.get(grp)
+                && !entry.members.contains(user)
+            {
+                missing.push(grp.clone());
+            }
+        }
+        if missing.is_empty() {
+            continue;
+        }
+        if !opts.dry_run {
+            if opts.no_live_commands {
+                for grp in &missing {
+                    if let Some(entry) = groups.get_mut(grp) {
+                        entry.members.insert(user.clone());
+                        edited_offline = true;
+                    }
+                }
+            } else {
+                let mut cmd = Command::new("usermod");
+                if opts.root != Path::new("/") {
+                    cmd.arg("-R").arg(&opts.root);
+                }
+                let joined = missing.join(",");
+                let status = cmd
+                    .arg("-aG")
+                    .arg(&joined)
+                    .arg(user)
+                    .status()
+                    .context("failed to run usermod")?;
+                if !status.success() {
+                    bail!("usermod -aG {joined} {user} exited with {status}");
+                }
+            }
+        }
+        report.changes.push(ChangeRecord {
+            module: "groups".into(),
+            target: format!("user:{user}"),
+            summary: format!("add '{user}' to groups {}", missing.join(",")),
+            applied: !opts.dry_run,
+        });
+    }
+
+    if edited_offline && !opts.dry_run && group_file.exists() {
+        let updated = update_group_members(&group_raw, &groups);
+        fs::write(&group_file, updated)
+            .with_context(|| format!("failed to update {}", group_file.display()))?;
+    }
+
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct GroupEntry {
+    gid: u32,
+    members: BTreeSet<String>,
+}
+
+fn parse_group_file(raw: &str) -> BTreeMap<String, GroupEntry> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let mut parts = line.split(':');
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let _pw = parts.next();
+        let Some(gid_str) = parts.next() else {
+            continue;
+        };
+        let Ok(gid) = gid_str.parse::<u32>() else {
+            continue;
+        };
+        let members = parts
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .collect();
+        map.insert(name.to_string(), GroupEntry { gid, members });
+    }
+    map
+}
+
+fn next_free_gid(existing: &BTreeMap<String, GroupEntry>) -> u32 {
+    let max_gid = existing
+        .values()
+        .map(|g| g.gid)
+        .filter(|g| *g < 1000)
+        .max()
+        .unwrap_or(950);
+    max_gid + 1
+}
+
+fn update_group_members(raw: &str, groups: &BTreeMap<String, GroupEntry>) -> String {
+    let mut seen = BTreeSet::new();
+    let mut lines: Vec<String> = raw
+        .lines()
+        .map(|line| {
+            let cols: Vec<&str> = line.split(':').collect();
+            if cols.len() >= 4
+                && let Some(entry) = groups.get(cols[0])
+            {
+                seen.insert(cols[0].to_string());
+                let joined: Vec<&str> = entry.members.iter().map(String::as_str).collect();
+                return format!("{}:{}:{}:{}", cols[0], cols[1], cols[2], joined.join(","));
+            }
+            line.to_string()
+        })
+        .collect();
+    for (name, entry) in groups {
+        if !seen.contains(name) {
+            let joined: Vec<&str> = entry.members.iter().map(String::as_str).collect();
+            lines.push(format!("{name}:x:{}:{}", entry.gid, joined.join(",")));
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn apply_sysctl(state: &SystemState, opts: &ApplyOptions, report: &mut ApplyReport) -> Result<()> {
+    let path = opts.root.join("etc/sysctl.d/90-conchy.conf");
+    if state.sysctl.is_empty() {
+        remove_if_present(
+            &path,
+            "sysctl",
+            "remove empty sysctl drop-in".into(),
+            opts.dry_run,
+            report,
+        )?;
+        return Ok(());
+    }
+    let mut body = String::from(HEADER);
+    for (k, v) in &state.sysctl {
+        body.push_str(&format!("{k} = {v}\n"));
+    }
+    let changed = write_if_changed(
+        &path,
+        &body,
+        "sysctl",
+        format!("update sysctl ({} key(s))", state.sysctl.len()),
+        opts.dry_run,
+        report,
+    )?;
+    if changed && !opts.dry_run && !opts.no_live_commands {
+        let _ = Command::new("sysctl").arg("--system").status();
+    }
+    Ok(())
+}
+
+fn apply_udev(state: &SystemState, opts: &ApplyOptions, report: &mut ApplyReport) -> Result<()> {
+    let path = opts.root.join("etc/udev/rules.d/90-conchy-system.rules");
+    if state.udev_rules.is_empty() {
+        remove_if_present(
+            &path,
+            "udev",
+            "remove empty udev rule drop-in".into(),
+            opts.dry_run,
+            report,
+        )?;
+        return Ok(());
+    }
+    let mut body = String::from(HEADER);
+    for (id, rule) in &state.udev_rules {
+        body.push_str(&format!("# {id}\n{rule}\n"));
+    }
+    let changed = write_if_changed(
+        &path,
+        &body,
+        "udev",
+        format!("update udev rules ({} rule(s))", state.udev_rules.len()),
+        opts.dry_run,
+        report,
+    )?;
+    if changed && !opts.dry_run && !opts.no_live_commands {
+        let _ = Command::new("udevadm")
+            .args(["control", "--reload-rules"])
+            .status();
+    }
+    Ok(())
+}
+
+fn apply_modprobe(
+    state: &SystemState,
+    opts: &ApplyOptions,
+    report: &mut ApplyReport,
+) -> Result<()> {
+    let path = opts.root.join("etc/modprobe.d/90-conchy.conf");
+    if state.modprobe_lines.is_empty() {
+        remove_if_present(
+            &path,
+            "modprobe",
+            "remove empty modprobe drop-in".into(),
+            opts.dry_run,
+            report,
+        )?;
+        return Ok(());
+    }
+    let mut body = String::from(HEADER);
+    for (id, line) in &state.modprobe_lines {
+        body.push_str(&format!("# {id}\n{line}\n"));
+    }
+    write_if_changed(
+        &path,
+        &body,
+        "modprobe",
+        format!("update modprobe ({} rule(s))", state.modprobe_lines.len()),
+        opts.dry_run,
+        report,
+    )?;
+    Ok(())
+}
+
+fn apply_kernel_cmdline(
+    state: &SystemState,
+    opts: &ApplyOptions,
+    report: &mut ApplyReport,
+) -> Result<()> {
+    if state.kernel_cmdline.is_empty() {
+        return Ok(());
+    }
+    let default_limine = opts.root.join("etc/default/limine");
+    let drop_line = format_kernel_params_env(&state.kernel_cmdline);
+    let existing = fs::read_to_string(&default_limine).unwrap_or_default();
+    let updated_env = upsert_limine_env(&existing, &drop_line);
+    write_if_changed(
+        &default_limine,
+        &updated_env,
+        "kernel-cmdline",
+        "sync /etc/default/limine kernel params".into(),
+        opts.dry_run,
+        report,
+    )?;
+
+    let limine_conf = find_limine_conf(&opts.root);
+    if let Some(conf_path) = limine_conf {
+        let conf_raw = fs::read_to_string(&conf_path)
+            .with_context(|| format!("failed to read {}", conf_path.display()))?;
+        let patched = patch_limine_conf(&conf_raw, &state.kernel_cmdline);
+        write_if_changed(
+            &conf_path,
+            &patched,
+            "kernel-cmdline",
+            format!("sync kernel cmdline in {}", conf_path.display()),
+            opts.dry_run,
+            report,
+        )?;
+    }
+    Ok(())
+}
+
+fn format_kernel_params_env(params: &BTreeMap<String, KernelParam>) -> String {
+    let active: Vec<String> = params
+        .values()
+        .filter(|p| p.present)
+        .map(|p| match &p.value {
+            Some(v) => format!("{}={}", p.key, v),
+            None => p.key.clone(),
+        })
+        .collect();
+    format!("CONCHY_KERNEL_PARAMS=\"{}\"", active.join(" "))
+}
+
+fn upsert_limine_env(existing: &str, assignment: &str) -> String {
+    let mut found = false;
+    let mut lines: Vec<String> = existing
+        .lines()
+        .map(|l| {
+            if l.starts_with("CONCHY_KERNEL_PARAMS=") {
+                found = true;
+                assignment.to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(assignment.to_string());
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn find_limine_conf(root: &Path) -> Option<PathBuf> {
+    [
+        root.join("boot/limine.conf"),
+        root.join("boot/limine/limine.conf"),
+        root.join("boot/EFI/limine/limine.conf"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+/// Applies desired kernel parameter additions/removals to `cmdline:` lines in `limine.conf`.
+pub fn patch_limine_conf(raw: &str, params: &BTreeMap<String, KernelParam>) -> String {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        let indent_len = line.len() - trimmed.len();
+        let indent = &line[..indent_len];
+        if let Some(rest) = trimmed.strip_prefix("cmdline:") {
+            let updated_tokens = reconcile_cmdline_tokens(rest.trim(), params);
+            out.push(format!("{indent}cmdline: {updated_tokens}"));
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    let mut joined = out.join("\n");
+    if raw.ends_with('\n') || !joined.is_empty() {
+        joined.push('\n');
+    }
+    joined
+}
+
+fn reconcile_cmdline_tokens(existing: &str, params: &BTreeMap<String, KernelParam>) -> String {
+    let mut tokens: Vec<String> = existing.split_whitespace().map(str::to_string).collect();
+    for param in params.values() {
+        tokens.retain(|tok| {
+            let tok_key = tok.split_once('=').map(|(k, _)| k).unwrap_or(tok);
+            tok_key != param.key
+        });
+        if param.present {
+            tokens.push(match &param.value {
+                Some(v) => format!("{}={}", param.key, v),
+                None => param.key.clone(),
+            });
+        }
+    }
+    tokens.join(" ")
+}
+
+fn apply_snapper(state: &SystemState, opts: &ApplyOptions, report: &mut ApplyReport) -> Result<()> {
+    if state.snapper_configs.is_empty() {
+        return Ok(());
+    }
+
+    let conf_d = opts.root.join("etc/conf.d/snapper");
+    let current_conf_d = fs::read_to_string(&conf_d).unwrap_or_default();
+    let updated_conf_d = merge_snapper_sysconfig(&current_conf_d, state.snapper_configs.keys());
+    write_if_changed(
+        &conf_d,
+        &updated_conf_d,
+        "snapper",
+        "update SNAPPER_CONFIGS in /etc/conf.d/snapper".into(),
+        opts.dry_run,
+        report,
+    )?;
+
+    let tmpl_path = opts.root.join("usr/share/snapper/config-templates/default");
+    let template_raw = fs::read_to_string(&tmpl_path).unwrap_or_default();
+
+    for (name, overrides) in &state.snapper_configs {
+        let cfg_path = opts.root.join("etc/snapper/configs").join(name);
+        let base_raw = fs::read_to_string(&cfg_path).unwrap_or_else(|_| template_raw.clone());
+        let patched = merge_shell_kv(&base_raw, overrides);
+        write_if_changed(
+            &cfg_path,
+            &patched,
+            "snapper",
+            format!("reconcile snapper config '{name}'"),
+            opts.dry_run,
+            report,
+        )?;
+    }
+    Ok(())
+}
+
+fn merge_snapper_sysconfig<'a>(raw: &str, desired: impl Iterator<Item = &'a String>) -> String {
+    let mut names: BTreeSet<String> = raw
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("SNAPPER_CONFIGS="))
+        .map(|val| {
+            val.trim_matches('"')
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    for d in desired {
+        names.insert(d.clone());
+    }
+    let joined: Vec<String> = names.into_iter().collect();
+    let kv = BTreeMap::from([("SNAPPER_CONFIGS".to_string(), joined.join(" "))]);
+    merge_shell_kv(raw, &kv)
+}
+
+fn merge_shell_kv(raw: &str, updates: &BTreeMap<String, String>) -> String {
+    let mut seen = BTreeSet::new();
+    let mut lines: Vec<String> = raw
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && let Some((k, _)) = trimmed.split_once('=')
+            {
+                let key = k.trim();
+                if let Some(val) = updates.get(key) {
+                    seen.insert(key.to_string());
+                    return format!("{key}=\"{val}\"");
+                }
+            }
+            line.to_string()
+        })
+        .collect();
+    for (k, v) in updates {
+        if !seen.contains(k) {
+            lines.push(format!("{k}=\"{v}\""));
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn apply_greetd(state: &SystemState, opts: &ApplyOptions, report: &mut ApplyReport) -> Result<()> {
+    let Some(g) = &state.greetd else {
+        return Ok(());
+    };
+    let path = opts.root.join("etc/greetd/config.toml");
+    let rendered = render_greetd_toml(g);
+    write_if_changed(
+        &path,
+        &rendered,
+        "greetd",
+        "sync /etc/greetd/config.toml".into(),
+        opts.dry_run,
+        report,
+    )?;
+    Ok(())
+}
+
+fn render_greetd_toml(g: &GreetdState) -> String {
+    let mut out = String::from(HEADER);
+    out.push_str(&format!("[terminal]\nvt = {}\n\n", g.vt.unwrap_or(7)));
+    if let (Some(cmd), Some(user)) = (&g.default_command, &g.default_user) {
+        out.push_str(&format!(
+            "[default_session]\ncommand = \"{cmd}\"\nuser = \"{user}\"\n"
+        ));
+    }
+    if let (Some(cmd), Some(user)) = (&g.initial_command, &g.initial_user) {
+        out.push_str(&format!(
+            "\n[initial_session]\ncommand = \"{cmd}\"\nuser = \"{user}\"\n"
+        ));
+    }
+    out
+}
+
+fn apply_binfmt(state: &SystemState, opts: &ApplyOptions, report: &mut ApplyReport) -> Result<()> {
+    let path = opts.root.join("etc/binfmt.d/90-conchy.conf");
+    if state.binfmt.is_empty() {
+        remove_if_present(
+            &path,
+            "binfmt",
+            "remove empty binfmt drop-in".into(),
+            opts.dry_run,
+            report,
+        )?;
+        return Ok(());
+    }
+    let mut body = String::from(HEADER);
+    for (name, line) in &state.binfmt {
+        body.push_str(&format!("# {name}\n{line}\n"));
+    }
+    write_if_changed(
+        &path,
+        &body,
+        "binfmt",
+        format!("update binfmt ({} handler(s))", state.binfmt.len()),
+        opts.dry_run,
+        report,
+    )?;
+    Ok(())
+}
+
+fn apply_xbps_repos(
+    state: &SystemState,
+    opts: &ApplyOptions,
+    report: &mut ApplyReport,
+) -> Result<()> {
+    for (name, repo) in &state.xbps_repos {
+        let filename = if name.ends_with(".conf") {
+            name.clone()
+        } else {
+            format!("{name}.conf")
+        };
+        let path = opts.root.join("etc/xbps.d").join(&filename);
+        if repo.present {
+            let expected = format!("{HEADER}repository={}\n", repo.url);
+            write_if_changed(
+                &path,
+                &expected,
+                "xbps-repos",
+                format!("configure repository '{filename}'"),
+                opts.dry_run,
+                report,
+            )?;
+        } else {
+            remove_if_present(
+                &path,
+                "xbps-repos",
+                format!("remove repository '{filename}'"),
+                opts.dry_run,
+                report,
+            )?;
+        }
+    }
+    Ok(())
+}
