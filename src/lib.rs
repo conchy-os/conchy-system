@@ -5,6 +5,8 @@ pub mod init;
 pub mod kdl_state;
 pub mod migrations;
 pub mod modules;
+pub mod secureboot;
+pub mod tpm;
 
 use std::path::PathBuf;
 
