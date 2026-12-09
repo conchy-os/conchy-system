@@ -22,6 +22,10 @@ pub struct SystemState {
     pub udev_rules: BTreeMap<String, String>,
     /// Modprobe configuration lines (`id -> line`).
     pub modprobe_lines: BTreeMap<String, String>,
+    /// Kernel modules to load at boot (`/etc/modules-load.d/90-conchy.conf`).
+    pub modules_load: BTreeMap<String, bool>,
+    /// PAM limits entries (`/etc/security/limits.d/90-conchy.conf`).
+    pub limits: BTreeMap<String, LimitEntry>,
     /// Kernel cmdline flags (`key` or `key=value`; `present=false` removes by key).
     pub kernel_cmdline: BTreeMap<String, KernelParam>,
     /// Snapper desired settings (`config_name -> { key -> value }`).
@@ -32,6 +36,15 @@ pub struct SystemState {
     pub binfmt: BTreeMap<String, String>,
     /// XBPS repositories (`filename_stem -> RepoSpec`).
     pub xbps_repos: BTreeMap<String, XbpsRepo>,
+    /// Battery charge control thresholds persisted via udev rule.
+    pub charge_limit: Option<ChargeLimit>,
+}
+
+/// Desired battery charge threshold settings (`/etc/udev/rules.d/91-conchy-charge-limit.rules`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChargeLimit {
+    pub end_threshold: u8,
+    pub start_threshold: Option<u8>,
 }
 
 /// Desired kernel command-line parameter state.
@@ -59,31 +72,59 @@ pub struct XbpsRepo {
     pub present: bool,
 }
 
-/// Collects `.kdl` files in lexical order from package defaults then admin overrides.
-pub fn collect_state_files(
+/// Desired `/etc/security/limits.d/90-conchy.conf` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitEntry {
+    pub domain: String,
+    pub limit_type: String,
+    pub item: String,
+    pub value: String,
+}
+
+/// Collects `.kdl` files in lexical order: package defaults -> optional device profile -> admin overrides -> extra files.
+pub fn collect_state_files_with_profile(
     system_dir: &Path,
+    device_profile: Option<&Path>,
     override_dir: &Path,
     extra_files: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    for dir in [system_dir, override_dir] {
-        if !dir.is_dir() {
-            continue;
-        }
-        let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-            .with_context(|| format!("failed to read {}", dir.display()))?
-            .filter_map(|e| e.ok().map(|v| v.path()))
-            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("kdl"))
-            .collect();
-        entries.sort();
-        files.extend(entries);
+    collect_kdl_dir(system_dir, &mut files)?;
+    if let Some(profile) = device_profile
+        && profile.is_file()
+    {
+        files.push(profile.to_path_buf());
     }
+    collect_kdl_dir(override_dir, &mut files)?;
     for extra in extra_files {
         if extra.is_file() {
             files.push(extra.clone());
         }
     }
     Ok(files)
+}
+
+/// Collects `.kdl` files in lexical order from package defaults then admin overrides.
+pub fn collect_state_files(
+    system_dir: &Path,
+    override_dir: &Path,
+    extra_files: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    collect_state_files_with_profile(system_dir, None, override_dir, extra_files)
+}
+
+fn collect_kdl_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .with_context(|| format!("failed to read {}", dir.display()))?
+        .filter_map(|e| e.ok().map(|v| v.path()))
+        .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("kdl"))
+        .collect();
+    entries.sort();
+    out.extend(entries);
+    Ok(())
 }
 
 /// Loads and merges all discovered KDL files in priority order.
@@ -110,11 +151,15 @@ fn apply_doc(state: &mut SystemState, doc: &KdlDocument) -> Result<()> {
             "sysctl" => parse_sysctl(state, node)?,
             "udev-rule" => parse_udev(state, node)?,
             "modprobe" => parse_modprobe(state, node)?,
+            "modules-load" => parse_modules_load(state, node)?,
+            "limits" => parse_limits(state, node)?,
             "kernel-param" => parse_kernel_param(state, node)?,
             "snapper" => parse_snapper(state, node)?,
             "greetd" => parse_greetd(state, node)?,
             "binfmt" => parse_binfmt(state, node)?,
             "xbps-repo" => parse_xbps_repo(state, node)?,
+            "charge-limit" => parse_charge_limit(state, node)?,
+            "device-match" => {}
             other => bail!("unknown top-level system directive '{other}'"),
         }
     }
@@ -234,6 +279,45 @@ fn parse_modprobe(state: &mut SystemState, node: &KdlNode) -> Result<()> {
     Ok(())
 }
 
+fn parse_modules_load(state: &mut SystemState, node: &KdlNode) -> Result<()> {
+    let module = first_string_arg(node, "modules-load")?;
+    let enabled = prop_bool(node, "enabled").unwrap_or(true);
+    state.modules_load.insert(module, enabled);
+    Ok(())
+}
+
+fn parse_limits(state: &mut SystemState, node: &KdlNode) -> Result<()> {
+    let id = first_string_arg(node, "limits")?;
+    let domain = prop_str(node, "domain")
+        .context("'limits' requires domain=\"...\"")?
+        .to_string();
+    let limit_type = prop_str(node, "limit_type")
+        .or_else(|| prop_str(node, "type"))
+        .context("'limits' requires limit_type=\"soft|hard|-\"")?
+        .to_string();
+    let item = prop_str(node, "item")
+        .context("'limits' requires item=\"...\"")?
+        .to_string();
+    let value = prop_str(node, "value")
+        .map(str::to_string)
+        .or_else(|| {
+            node.get("value")
+                .and_then(|e| e.value().as_i64())
+                .map(|n| n.to_string())
+        })
+        .context("'limits' requires value=\"...\"")?;
+    state.limits.insert(
+        id,
+        LimitEntry {
+            domain,
+            limit_type,
+            item,
+            value,
+        },
+    );
+    Ok(())
+}
+
 fn parse_kernel_param(state: &mut SystemState, node: &KdlNode) -> Result<()> {
     let key = first_string_arg(node, "kernel-param")?;
     let value = prop_str(node, "value").map(str::to_string);
@@ -336,5 +420,30 @@ fn parse_xbps_repo(state: &mut SystemState, node: &KdlNode) -> Result<()> {
         bail!("xbps-repo '{name}' requires url=\"...\" when present=true");
     }
     state.xbps_repos.insert(name, XbpsRepo { url, present });
+    Ok(())
+}
+
+fn parse_charge_limit(state: &mut SystemState, node: &KdlNode) -> Result<()> {
+    let end_raw = node
+        .get("end")
+        .or_else(|| node.get(0))
+        .and_then(|e| e.value().as_i64())
+        .context("'charge-limit' requires end=<20..=100>")?;
+    if !(20..=100).contains(&end_raw) {
+        bail!("charge-limit end must be between 20 and 100, got {end_raw}");
+    }
+    let start_threshold = match node.get("start").and_then(|e| e.value().as_i64()) {
+        Some(s) => {
+            if !(0..end_raw).contains(&s) {
+                bail!("charge-limit start ({s}) must be in 0..{end_raw}");
+            }
+            Some(s as u8)
+        }
+        None => None,
+    };
+    state.charge_limit = Some(ChargeLimit {
+        end_threshold: end_raw as u8,
+        start_threshold,
+    });
     Ok(())
 }

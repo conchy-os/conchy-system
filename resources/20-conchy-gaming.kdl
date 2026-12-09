@@ -1,0 +1,17 @@
+// Declarative gaming profile for Conchy OS (`conchy-gaming`)
+// Enables Void nonfree + multilib repositories and CachyOS-equivalent kernel/ulimit tuning.
+
+xbps-repo "20-void-nonfree" url="https://repo-default.voidlinux.org/current/nonfree" present=true
+xbps-repo "20-void-multilib" url="https://repo-default.voidlinux.org/current/multilib" present=true
+xbps-repo "20-void-multilib-nonfree" url="https://repo-default.voidlinux.org/current/multilib/nonfree" present=true
+
+sysctl {
+    vm.max_map_count 2147483642
+}
+
+// Kernel ntsync synchronization primitive for Wine/Proton (Linux 6.14+)
+modules-load "ntsync"
+
+// Raise open file descriptor limits for Wine/Proton/esync/fsync games
+limits "gaming-nofile-soft" domain="*" limit_type="soft" item="nofile" value="524288"
+limits "gaming-nofile-hard" domain="*" limit_type="hard" item="nofile" value="1048576"

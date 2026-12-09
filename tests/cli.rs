@@ -304,3 +304,205 @@ fn system_and_user_migrations_execute_once_without_data_loss() {
     );
     assert!(String::from_utf8_lossy(&u2.stdout).contains("skipped_already_applied"));
 }
+
+#[test]
+fn macbook_device_profile_matches_dmi_and_applies_bcm5974_quirks_idempotently() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // Fake DMI identity for an Apple MacBook Pro.
+    let dmi = root.join("sys/class/dmi/id");
+    fs::create_dir_all(&dmi).unwrap();
+    fs::write(dmi.join("sys_vendor"), "Apple Inc.\n").unwrap();
+    fs::write(dmi.join("product_name"), "MacBookPro16,1\n").unwrap();
+    fs::write(dmi.join("product_family"), "MacBook Pro\n").unwrap();
+
+    // Seed the MacBook profile from conchy-os/device-profiles/apple/macbookpro.kdl.
+    let profiles_dir = root.join("usr/share/conchy/device-profiles/apple");
+    fs::create_dir_all(&profiles_dir).unwrap();
+    let macbook_kdl = r#"
+device-match vendor="Apple Inc." product="MacBookPro"
+kernel-param "mem_sleep_default" value="deep"
+modprobe "90-conchy-macbook-hid-apple" line="options hid_apple fnmode=2"
+udev-rule "90-conchy-macbook-bcm5974" rule="ACTION==\"add|change\", SUBSYSTEM==\"input\", ATTRS{name}==\"*bcm5974*\", ENV{LIBINPUT_ATTR_PRESSURE_RANGE}=\"10:8\""
+"#;
+    fs::write(profiles_dir.join("macbookpro.kdl"), macbook_kdl).unwrap();
+
+    // 1. `conchy-system device-profile --json` detects the profile.
+    let dp_out = Command::new(bin())
+        .args(["--root", root.to_str().unwrap(), "--json", "device-profile"])
+        .output()
+        .unwrap();
+    assert!(dp_out.status.success());
+    let dp_json: serde_json::Value = serde_json::from_slice(&dp_out.stdout).unwrap();
+    assert!(
+        dp_json["profile"]
+            .as_str()
+            .unwrap()
+            .ends_with("apple/macbookpro.kdl")
+    );
+
+    // 2. `conchy-system apply` automatically loads and applies the MacBook profile.
+    let apply1 = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "--json",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        apply1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&apply1.stderr)
+    );
+    let rep1: serde_json::Value = serde_json::from_slice(&apply1.stdout).unwrap();
+    assert!(
+        rep1["device_profile"]
+            .as_str()
+            .unwrap()
+            .ends_with("apple/macbookpro.kdl")
+    );
+    assert!(
+        fs::read_to_string(root.join("etc/udev/rules.d/90-conchy-system.rules"))
+            .unwrap()
+            .contains("bcm5974")
+    );
+    assert!(
+        fs::read_to_string(root.join("etc/modprobe.d/90-conchy.conf"))
+            .unwrap()
+            .contains("hid_apple fnmode=2")
+    );
+    assert!(
+        fs::read_to_string(root.join("etc/default/limine"))
+            .unwrap()
+            .contains("mem_sleep_default=deep")
+    );
+
+    // 3. Re-running apply is idempotent.
+    let apply2 = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(apply2.status.success());
+    assert!(String::from_utf8_lossy(&apply2.stdout).contains("no changes"));
+}
+
+#[test]
+fn gaming_profile_applies_sysctl_ntsync_limits_and_multilib_repos_idempotently() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let sys_dir = root.join("usr/share/conchy/system");
+    fs::create_dir_all(&sys_dir).unwrap();
+    fs::write(
+        sys_dir.join("20-conchy-gaming.kdl"),
+        include_str!("../resources/20-conchy-gaming.kdl"),
+    )
+    .unwrap();
+
+    let out1 = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    assert!(
+        fs::read_to_string(root.join("etc/sysctl.d/90-conchy.conf"))
+            .unwrap()
+            .contains("vm.max_map_count = 2147483642")
+    );
+    assert!(
+        fs::read_to_string(root.join("etc/modules-load.d/90-conchy.conf"))
+            .unwrap()
+            .contains("ntsync")
+    );
+    let limits = fs::read_to_string(root.join("etc/security/limits.d/90-conchy.conf")).unwrap();
+    assert!(limits.contains("* soft nofile 524288"));
+    assert!(limits.contains("* hard nofile 1048576"));
+    assert!(root.join("etc/xbps.d/20-void-nonfree.conf").is_file());
+    assert!(root.join("etc/xbps.d/20-void-multilib.conf").is_file());
+
+    let out2 = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("no changes"));
+}
+
+#[test]
+fn winrun_binfmt_and_battery_charge_limit_apply_idempotently() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let sys_dir = root.join("usr/share/conchy/system");
+    let ovr_dir = root.join("etc/conchy/system.d");
+    fs::create_dir_all(&sys_dir).unwrap();
+    fs::create_dir_all(&ovr_dir).unwrap();
+
+    fs::write(
+        sys_dir.join("25-conchy-winrun-binfmt.kdl"),
+        include_str!("../resources/25-conchy-winrun-binfmt.kdl"),
+    )
+    .unwrap();
+    fs::write(
+        ovr_dir.join("91-battery.kdl"),
+        "charge-limit end=80 start=75\n",
+    )
+    .unwrap();
+
+    let out1 = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let binfmt = fs::read_to_string(root.join("etc/binfmt.d/90-conchy.conf")).unwrap();
+    assert!(binfmt.contains(":conchy-winrun:M:0:MZ::/usr/bin/conchy-winrun:OC"));
+
+    let udev =
+        fs::read_to_string(root.join("etc/udev/rules.d/91-conchy-charge-limit.rules")).unwrap();
+    assert!(udev.contains("ATTR{charge_control_end_threshold}=\"80\""));
+    assert!(udev.contains("ATTR{charge_control_start_threshold}=\"75\""));
+
+    let out2 = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("no changes"));
+}

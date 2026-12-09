@@ -41,6 +41,10 @@ struct Cli {
     #[arg(long, global = true)]
     system_dir: Option<PathBuf>,
 
+    /// Override hardware device profiles directory (defaults to <root>/usr/share/conchy/device-profiles).
+    #[arg(long, global = true)]
+    device_profiles_dir: Option<PathBuf>,
+
     /// Override admin state directory (defaults to <root>/etc/conchy/system.d).
     #[arg(long, global = true)]
     override_dir: Option<PathBuf>,
@@ -74,6 +78,8 @@ enum Commands {
     },
     /// Check system convergence without modifying anything (alias for `apply --dry-run`).
     Status,
+    /// Show detected DMI hardware identity and matched device profile.
+    DeviceProfile,
     /// Run pending system migrations once, recording state in /var/lib/conchy/migrations.
     Migrate {
         /// Report pending migrations without running them.
@@ -119,6 +125,9 @@ fn run() -> Result<()> {
     if let Some(dir) = cli.system_dir {
         base_opts.system_dir = dir;
     }
+    if let Some(dir) = cli.device_profiles_dir {
+        base_opts.device_profiles_dir = dir;
+    }
     if let Some(dir) = cli.override_dir {
         base_opts.override_dir = dir;
     }
@@ -138,6 +147,32 @@ fn run() -> Result<()> {
             base_opts.dry_run = true;
             let report = run_apply(&base_opts)?;
             print_apply_report(&report, cli.json);
+        }
+        Commands::DeviceProfile => {
+            let dmi = conchy_system::device_profile::read_dmi_identity(&base_opts.root);
+            let matched = conchy_system::device_profile::find_matching_profile(
+                &base_opts.device_profiles_dir,
+                &dmi,
+            );
+            if cli.json {
+                let payload = serde_json::json!({
+                    "dmi": dmi,
+                    "profile": matched.map(|p| p.display().to_string()),
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                println!(
+                    "vendor={} product={} family={} board={}",
+                    dmi.sys_vendor.as_deref().unwrap_or("-"),
+                    dmi.product_name.as_deref().unwrap_or("-"),
+                    dmi.product_family.as_deref().unwrap_or("-"),
+                    dmi.board_name.as_deref().unwrap_or("-"),
+                );
+                match matched {
+                    Some(p) => println!("matched profile: {}", p.display()),
+                    None => println!("matched profile: none"),
+                }
+            }
         }
         Commands::Migrate {
             dry_run,

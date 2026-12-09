@@ -7,9 +7,10 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+use crate::device_profile::{find_matching_profile, read_dmi_identity};
 use crate::init::select_backend;
 use crate::kdl_state::{
-    GreetdState, KernelParam, SystemState, collect_state_files, load_merged_state,
+    GreetdState, KernelParam, SystemState, collect_state_files_with_profile, load_merged_state,
 };
 use crate::{ApplyOptions, ApplyReport, ChangeRecord};
 
@@ -17,13 +18,25 @@ const HEADER: &str = "# Managed by conchy-system; edit /etc/conchy/system.d/*.kd
 
 /// Loads desired state for `opts` and applies (or dry-runs) every module idempotently.
 pub fn run_apply(opts: &ApplyOptions) -> Result<ApplyReport> {
-    let files = collect_state_files(&opts.system_dir, &opts.override_dir, &opts.extra_files)?;
+    let matched_profile = if opts.disable_device_profile {
+        None
+    } else {
+        let dmi = read_dmi_identity(&opts.root);
+        find_matching_profile(&opts.device_profiles_dir, &dmi)
+    };
+    let files = collect_state_files_with_profile(
+        &opts.system_dir,
+        matched_profile.as_deref(),
+        &opts.override_dir,
+        &opts.extra_files,
+    )?;
     let state = load_merged_state(&files)?;
     let backend = select_backend(&opts.root, opts.init);
 
     let mut report = ApplyReport {
         dry_run: opts.dry_run,
         init_backend: backend.name().to_string(),
+        device_profile: matched_profile.map(|p| p.display().to_string()),
         source_files: files.iter().map(|p| p.display().to_string()).collect(),
         ..Default::default()
     };
@@ -44,11 +57,14 @@ pub fn run_apply(opts: &ApplyOptions) -> Result<ApplyReport> {
     apply_sysctl(&state, opts, &mut report)?;
     apply_udev(&state, opts, &mut report)?;
     apply_modprobe(&state, opts, &mut report)?;
+    apply_modules_load(&state, opts, &mut report)?;
+    apply_limits(&state, opts, &mut report)?;
     apply_kernel_cmdline(&state, opts, &mut report)?;
     apply_snapper(&state, opts, &mut report)?;
     apply_greetd(&state, opts, &mut report)?;
     apply_binfmt(&state, opts, &mut report)?;
     apply_xbps_repos(&state, opts, &mut report)?;
+    apply_charge_limit(&state, opts, &mut report)?;
 
     Ok(report)
 }
@@ -363,6 +379,115 @@ fn apply_modprobe(
         &body,
         "modprobe",
         format!("update modprobe ({} rule(s))", state.modprobe_lines.len()),
+        opts.dry_run,
+        report,
+    )?;
+    Ok(())
+}
+
+fn apply_modules_load(
+    state: &SystemState,
+    opts: &ApplyOptions,
+    report: &mut ApplyReport,
+) -> Result<()> {
+    let path = opts.root.join("etc/modules-load.d/90-conchy.conf");
+    let enabled: Vec<&String> = state
+        .modules_load
+        .iter()
+        .filter_map(|(m, on)| if *on { Some(m) } else { None })
+        .collect();
+    if enabled.is_empty() {
+        remove_if_present(
+            &path,
+            "modules-load",
+            "remove empty modules-load drop-in".into(),
+            opts.dry_run,
+            report,
+        )?;
+        return Ok(());
+    }
+    let mut content = String::from(HEADER);
+    for module in enabled {
+        content.push_str(module);
+        content.push('\n');
+    }
+    write_if_changed(
+        &path,
+        &content,
+        "modules-load",
+        "sync /etc/modules-load.d/90-conchy.conf".into(),
+        opts.dry_run,
+        report,
+    )?;
+    Ok(())
+}
+
+fn apply_limits(state: &SystemState, opts: &ApplyOptions, report: &mut ApplyReport) -> Result<()> {
+    let path = opts.root.join("etc/security/limits.d/90-conchy.conf");
+    if state.limits.is_empty() {
+        remove_if_present(
+            &path,
+            "limits",
+            "remove empty limits.d drop-in".into(),
+            opts.dry_run,
+            report,
+        )?;
+        return Ok(());
+    }
+    let mut content = String::from(HEADER);
+    for (id, entry) in &state.limits {
+        content.push_str(&format!(
+            "# {id}\n{} {} {} {}\n",
+            entry.domain, entry.limit_type, entry.item, entry.value
+        ));
+    }
+    write_if_changed(
+        &path,
+        &content,
+        "limits",
+        "sync /etc/security/limits.d/90-conchy.conf".into(),
+        opts.dry_run,
+        report,
+    )?;
+    Ok(())
+}
+
+fn apply_charge_limit(
+    state: &SystemState,
+    opts: &ApplyOptions,
+    report: &mut ApplyReport,
+) -> Result<()> {
+    let path = opts
+        .root
+        .join("etc/udev/rules.d/91-conchy-charge-limit.rules");
+    let Some(limit) = &state.charge_limit else {
+        remove_if_present(
+            &path,
+            "charge-limit",
+            "remove battery charge-limit udev rule".into(),
+            opts.dry_run,
+            report,
+        )?;
+        return Ok(());
+    };
+    let mut content = String::from(HEADER);
+    content.push_str(&format!(
+        "ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"BAT*\", TEST==\"charge_control_end_threshold\", ATTR{{charge_control_end_threshold}}==\"*\", ATTR{{charge_control_end_threshold}}=\"{}\", RUN+=\"/bin/chgrp wheel /sys$devpath/charge_control_end_threshold\", RUN+=\"/bin/chmod 0664 /sys$devpath/charge_control_end_threshold\"\n",
+        limit.end_threshold
+    ));
+    if let Some(start) = limit.start_threshold {
+        content.push_str(&format!(
+            "ACTION==\"add|change\", SUBSYSTEM==\"power_supply\", KERNEL==\"BAT*\", TEST==\"charge_control_start_threshold\", ATTR{{charge_control_start_threshold}}==\"*\", ATTR{{charge_control_start_threshold}}=\"{start}\", RUN+=\"/bin/chgrp wheel /sys$devpath/charge_control_start_threshold\", RUN+=\"/bin/chmod 0664 /sys$devpath/charge_control_start_threshold\"\n"
+        ));
+    }
+    write_if_changed(
+        &path,
+        &content,
+        "charge-limit",
+        format!(
+            "persist battery charge limit ({}%) via udev",
+            limit.end_threshold
+        ),
         opts.dry_run,
         report,
     )?;

@@ -1,0 +1,7 @@
+// Declarative binfmt_misc registration for running Windows PE (.exe) binaries directly
+// from the terminal (`./app.exe` -> `/usr/bin/conchy-winrun`).
+// On Void Linux, `binfmt-support` loads `/etc/binfmt.d/*.conf` under runit;
+// on Arch Linux, `systemd-binfmt` loads `/etc/binfmt.d/*.conf` (conflicts with `umu-binfmt`
+// are avoided by shipping a single Conchy-managed handler in `90-conchy.conf`).
+
+binfmt "conchy-winrun" type="M" offset="0" magic="MZ" interpreter="/usr/bin/conchy-winrun" flags="OC"
