@@ -612,13 +612,23 @@ fn xiaomi_tm2424_device_profile_matches_dmi_and_applies_sleep_hook_and_params() 
     fs::write(dmi.join("product_name"), "Xiaomi Book Pro 14\n").unwrap();
     fs::write(dmi.join("board_name"), "TM2424\n").unwrap();
 
-    // Load the real conchy-os/device-profiles/xiaomi/tm2424.kdl profile.
+    // Write the Xiaomi Book Pro 14 (2026) TM2424 device profile fixture directly so this test
+    // works in isolated CI checkouts without requiring sibling repo `../conchy-os`.
     let profiles_dir = root.join("usr/share/conchy/device-profiles/xiaomi");
     fs::create_dir_all(&profiles_dir).unwrap();
-    let real_profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../conchy-os/device-profiles/xiaomi/tm2424.kdl");
-    let profile_contents = fs::read_to_string(&real_profile)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", real_profile.display()));
+    let profile_contents = r###"device-match vendor="XIAOMI" product="Xiaomi Book Pro 14" board="TM2424"
+kernel-param "i8042.dumbkbd" value="1"
+kernel-param "xe.enable_psr" value="0"
+sleep-hook "90-bitland-wmi" script=r#"#!/bin/sh
+DEV="B60BFB48-3E5B-49E4-A0E9-8CFFE1B3434B-4"
+DRIVER_PATH="/sys/bus/wmi/drivers/bitland-mifs-wmi"
+case "$1" in
+  pre)  [ -d "$DRIVER_PATH/$DEV" ] && printf '%s' "$DEV" > "$DRIVER_PATH/unbind" 2>/dev/null || true ;;
+  post) [ -d "$DRIVER_PATH" ] && [ ! -d "$DRIVER_PATH/$DEV" ] && printf '%s' "$DEV" > "$DRIVER_PATH/bind" 2>/dev/null || true ;;
+esac
+"#
+charge-limit end=80
+"###;
     fs::write(profiles_dir.join("tm2424.kdl"), profile_contents).unwrap();
 
     let out1 = Command::new(bin())
