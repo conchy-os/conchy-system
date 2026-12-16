@@ -174,6 +174,12 @@ enum TpmAction {
         /// LUKS2 block device.
         #[arg(long)]
         device: PathBuf,
+        /// Read existing LUKS2 recovery passphrase from file.
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        /// Read existing LUKS2 recovery passphrase from environment variable.
+        #[arg(long)]
+        passphrase_env: Option<String>,
     },
 }
 
@@ -446,8 +452,22 @@ fn handle_tpm(action: TpmAction, json: bool) -> Result<()> {
                 std::io::stdout().write_all(&key)?;
             }
         }
-        TpmAction::Wipe { device } => {
-            let removed = tpm::wipe_tpm2_tokens(&device)?;
+        TpmAction::Wipe {
+            device,
+            passphrase_file,
+            passphrase_env,
+        } => {
+            let existing = tpm::list_conchy_tokens(&device)?;
+            let removed = if existing.is_empty() {
+                0
+            } else {
+                let passphrase = tpm::read_secret_input(
+                    passphrase_file.as_deref(),
+                    passphrase_env.as_deref(),
+                    "Existing LUKS2 recovery passphrase: ",
+                )?;
+                tpm::wipe_tpm2_tokens(&device, Some(&passphrase))?
+            };
             if json {
                 println!(
                     "{}",

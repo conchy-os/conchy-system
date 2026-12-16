@@ -38,6 +38,15 @@ pub struct SystemState {
     pub xbps_repos: BTreeMap<String, XbpsRepo>,
     /// Battery charge control thresholds persisted via udev rule.
     pub charge_limit: Option<ChargeLimit>,
+    /// Sleep hook scripts installed under `/etc/elogind/system-sleep/<name>`.
+    pub sleep_hooks: BTreeMap<String, SleepHook>,
+}
+
+/// Desired `/etc/elogind/system-sleep/<name>` hook script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SleepHook {
+    pub script: String,
+    pub present: bool,
 }
 
 /// Desired battery charge threshold settings (`/etc/udev/rules.d/91-conchy-charge-limit.rules`).
@@ -136,13 +145,13 @@ pub fn load_merged_state(files: &[PathBuf]) -> Result<SystemState> {
         let doc: KdlDocument = raw
             .parse()
             .with_context(|| format!("invalid KDL in {}", path.display()))?;
-        apply_doc(&mut state, &doc)
+        apply_doc(&mut state, &doc, path.parent())
             .with_context(|| format!("invalid system state schema in {}", path.display()))?;
     }
     Ok(state)
 }
 
-fn apply_doc(state: &mut SystemState, doc: &KdlDocument) -> Result<()> {
+fn apply_doc(state: &mut SystemState, doc: &KdlDocument, base_dir: Option<&Path>) -> Result<()> {
     for node in doc.nodes() {
         match node.name().value() {
             "service" => parse_service(state, node)?,
@@ -159,6 +168,7 @@ fn apply_doc(state: &mut SystemState, doc: &KdlDocument) -> Result<()> {
             "binfmt" => parse_binfmt(state, node)?,
             "xbps-repo" => parse_xbps_repo(state, node)?,
             "charge-limit" => parse_charge_limit(state, node)?,
+            "sleep-hook" => parse_sleep_hook(state, node, base_dir)?,
             "device-match" => {}
             other => bail!("unknown top-level system directive '{other}'"),
         }
@@ -445,5 +455,75 @@ fn parse_charge_limit(state: &mut SystemState, node: &KdlNode) -> Result<()> {
         end_threshold: end_raw as u8,
         start_threshold,
     });
+    Ok(())
+}
+
+fn parse_sleep_hook(
+    state: &mut SystemState,
+    node: &KdlNode,
+    base_dir: Option<&Path>,
+) -> Result<()> {
+    let name = first_string_arg(node, "sleep-hook")?;
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        bail!("invalid sleep-hook name '{name}': must be a plain filename");
+    }
+    let present = prop_bool(node, "present").unwrap_or(true);
+    if !present {
+        state.sleep_hooks.insert(
+            name,
+            SleepHook {
+                script: String::new(),
+                present: false,
+            },
+        );
+        return Ok(());
+    }
+
+    let inline_script = prop_str(node, "script")
+        .or_else(|| node.children().and_then(|d| child_str(d, "script")))
+        .map(str::to_string);
+    let source_path =
+        prop_str(node, "source").or_else(|| node.children().and_then(|d| child_str(d, "source")));
+
+    let mut script = match (inline_script, source_path) {
+        (Some(_), Some(_)) => {
+            bail!("sleep-hook '{name}' cannot specify both 'script' and 'source'")
+        }
+        (Some(s), None) => s,
+        (None, Some(src)) => {
+            let src_path = Path::new(src);
+            let resolved = if src_path.is_absolute() {
+                src_path.to_path_buf()
+            } else if let Some(dir) = base_dir {
+                dir.join(src_path)
+            } else {
+                src_path.to_path_buf()
+            };
+            fs::read_to_string(&resolved).with_context(|| {
+                format!(
+                    "sleep-hook '{name}' failed to read source script {}",
+                    resolved.display()
+                )
+            })?
+        }
+        (None, None) => {
+            bail!("sleep-hook '{name}' requires script=\"...\" or source=\"...\"")
+        }
+    };
+
+    if script.trim().is_empty() {
+        bail!("sleep-hook '{name}' script content cannot be empty");
+    }
+    if !script.ends_with('\n') {
+        script.push('\n');
+    }
+
+    state.sleep_hooks.insert(
+        name,
+        SleepHook {
+            script,
+            present: true,
+        },
+    );
     Ok(())
 }

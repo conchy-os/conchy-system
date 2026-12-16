@@ -506,3 +506,224 @@ fn winrun_binfmt_and_battery_charge_limit_apply_idempotently() {
     assert!(out2.status.success());
     assert!(String::from_utf8_lossy(&out2.stdout).contains("no changes"));
 }
+
+#[test]
+fn sleep_hook_inline_source_mode_0755_and_removal_work_idempotently() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let sys_dir = root.join("usr/share/conchy/system");
+    let ovr_dir = root.join("etc/conchy/system.d");
+    fs::create_dir_all(&sys_dir).unwrap();
+    fs::create_dir_all(&ovr_dir).unwrap();
+
+    fs::write(
+        sys_dir.join("external-hook.sh"),
+        "#!/bin/sh\necho from-source\n",
+    )
+    .unwrap();
+    fs::write(
+        sys_dir.join("30-sleep.kdl"),
+        r##"
+sleep-hook "10-inline" script=r#"#!/bin/sh
+echo inline
+"#
+sleep-hook "20-from-source" source="external-hook.sh"
+"##,
+    )
+    .unwrap();
+
+    // First apply installs both hooks with mode 0755.
+    let out1 = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let inline_path = root.join("etc/elogind/system-sleep/10-inline");
+    let source_path = root.join("etc/elogind/system-sleep/20-from-source");
+    assert_eq!(
+        fs::read_to_string(&inline_path).unwrap(),
+        "#!/bin/sh\necho inline\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&source_path).unwrap(),
+        "#!/bin/sh\necho from-source\n"
+    );
+    assert_eq!(
+        fs::metadata(&inline_path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::metadata(&source_path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // Second apply is idempotent.
+    let out2 = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("no changes"));
+
+    // Admin override with present=false removes the hook cleanly.
+    fs::write(
+        ovr_dir.join("99-disable-hook.kdl"),
+        "sleep-hook \"20-from-source\" present=false\n",
+    )
+    .unwrap();
+    let out3 = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(out3.status.success());
+    assert!(!source_path.exists());
+    assert!(inline_path.exists());
+}
+
+#[test]
+fn xiaomi_tm2424_device_profile_matches_dmi_and_applies_sleep_hook_and_params() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // Fake DMI identity matching Xiaomi Book Pro 14 (2026) / Bitland TM2424.
+    let dmi = root.join("sys/class/dmi/id");
+    fs::create_dir_all(&dmi).unwrap();
+    fs::write(dmi.join("sys_vendor"), "XIAOMI\n").unwrap();
+    fs::write(dmi.join("product_name"), "Xiaomi Book Pro 14\n").unwrap();
+    fs::write(dmi.join("board_name"), "TM2424\n").unwrap();
+
+    // Load the real conchy-os/device-profiles/xiaomi/tm2424.kdl profile.
+    let profiles_dir = root.join("usr/share/conchy/device-profiles/xiaomi");
+    fs::create_dir_all(&profiles_dir).unwrap();
+    let real_profile = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../conchy-os/device-profiles/xiaomi/tm2424.kdl");
+    let profile_contents = fs::read_to_string(&real_profile)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", real_profile.display()));
+    fs::write(profiles_dir.join("tm2424.kdl"), profile_contents).unwrap();
+
+    let out1 = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "--json",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert!(
+        rep["device_profile"]
+            .as_str()
+            .unwrap()
+            .ends_with("xiaomi/tm2424.kdl")
+    );
+
+    let limine = fs::read_to_string(root.join("etc/default/limine")).unwrap();
+    assert!(limine.contains("i8042.dumbkbd=1"));
+    assert!(limine.contains("xe.enable_psr=0"));
+
+    let hook_path = root.join("etc/elogind/system-sleep/90-bitland-wmi");
+    let hook_text = fs::read_to_string(&hook_path).unwrap();
+    assert!(hook_text.contains("bitland-mifs-wmi"));
+    assert!(hook_text.contains("B60BFB48-3E5B-49E4-A0E9-8CFFE1B3434B-4"));
+    assert_eq!(
+        fs::metadata(&hook_path).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    let charge_udev =
+        fs::read_to_string(root.join("etc/udev/rules.d/91-conchy-charge-limit.rules")).unwrap();
+    assert!(charge_udev.contains("ATTR{charge_control_end_threshold}=\"80\""));
+
+    // Idempotent second run.
+    let out2 = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("no changes"));
+}
+
+#[test]
+fn base_state_decouples_greetd_into_conchy_de_descriptor() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let sys_dir = root.join("usr/share/conchy/system");
+    fs::create_dir_all(&sys_dir).unwrap();
+    fs::write(
+        sys_dir.join("10-conchy-base.kdl"),
+        include_str!("../resources/10-conchy-base.kdl"),
+    )
+    .unwrap();
+
+    // Applying only 10-conchy-base.kdl must NOT write /etc/greetd/config.toml.
+    let base_out = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        base_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&base_out.stderr)
+    );
+    assert!(!root.join("etc/greetd/config.toml").exists());
+
+    // Adding 20-conchy-de.kdl configures greetd with conchy-wm --greeter.
+    fs::write(
+        sys_dir.join("20-conchy-de.kdl"),
+        include_str!("../resources/20-conchy-de.kdl"),
+    )
+    .unwrap();
+    let de_out = Command::new(bin())
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--no-live-commands",
+            "apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        de_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&de_out.stderr)
+    );
+    let greetd_cfg = fs::read_to_string(root.join("etc/greetd/config.toml")).unwrap();
+    assert!(greetd_cfg.contains("conchy-wm --greeter -- conchy-greet"));
+}

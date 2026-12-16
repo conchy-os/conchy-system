@@ -1,0 +1,13 @@
+// Declarative system state for the Conchy desktop environment.
+// Kept separate from 10-conchy-base.kdl so removing Conchy DE does not force
+// greetd or conchy-wm --greeter.
+
+service "greetd" enabled=true
+
+user-groups "_greeter" add="video,input,_seatd"
+
+greetd {
+    vt 7
+    default-command "conchy-wm --greeter -- conchy-greet"
+    default-user "_greeter"
+}

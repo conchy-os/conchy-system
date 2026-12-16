@@ -65,6 +65,7 @@ pub fn run_apply(opts: &ApplyOptions) -> Result<ApplyReport> {
     apply_binfmt(&state, opts, &mut report)?;
     apply_xbps_repos(&state, opts, &mut report)?;
     apply_charge_limit(&state, opts, &mut report)?;
+    apply_sleep_hooks(&state, opts, &mut report)?;
 
     Ok(report)
 }
@@ -87,6 +88,50 @@ fn write_if_changed(
                 .with_context(|| format!("failed to create directory {}", parent.display()))?;
         }
         fs::write(path, expected).with_context(|| format!("failed to write {}", path.display()))?;
+    }
+    report.changes.push(ChangeRecord {
+        module: module.to_string(),
+        target: path.display().to_string(),
+        summary,
+        applied: !dry_run,
+    });
+    Ok(true)
+}
+
+fn write_executable_if_changed(
+    path: &Path,
+    expected: &str,
+    module: &str,
+    summary: String,
+    dry_run: bool,
+    report: &mut ApplyReport,
+) -> Result<bool> {
+    let current = fs::read_to_string(path).ok();
+    #[cfg(unix)]
+    let mode_matches = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .ok()
+            .is_some_and(|m| (m.permissions().mode() & 0o777) == 0o755)
+    };
+    #[cfg(not(unix))]
+    let mode_matches = true;
+
+    if current.as_deref() == Some(expected) && mode_matches {
+        return Ok(false);
+    }
+    if !dry_run {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+        fs::write(path, expected).with_context(|| format!("failed to write {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("failed to chmod 0755 {}", path.display()))?;
+        }
     }
     report.changes.push(ChangeRecord {
         module: module.to_string(),
@@ -784,6 +829,35 @@ fn apply_xbps_repos(
                 &path,
                 "xbps-repos",
                 format!("remove repository '{filename}'"),
+                opts.dry_run,
+                report,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_sleep_hooks(
+    state: &SystemState,
+    opts: &ApplyOptions,
+    report: &mut ApplyReport,
+) -> Result<()> {
+    for (name, hook) in &state.sleep_hooks {
+        let path = opts.root.join("etc/elogind/system-sleep").join(name);
+        if hook.present {
+            write_executable_if_changed(
+                &path,
+                &hook.script,
+                "sleep-hook",
+                format!("install sleep hook '{name}' (0755)"),
+                opts.dry_run,
+                report,
+            )?;
+        } else {
+            remove_if_present(
+                &path,
+                "sleep-hook",
+                format!("remove sleep hook '{name}'"),
                 opts.dry_run,
                 report,
             )?;

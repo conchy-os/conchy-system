@@ -175,6 +175,7 @@ dependencies = [
  "chrono",
  "clap",
  "kdl",
+ "libc",
  "serde",
  "serde_json",
  "sha2",

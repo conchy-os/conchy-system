@@ -23,10 +23,16 @@ pub const TOKEN_TYPE: &str = "conchy-tpm2";
 pub const DEFAULT_PCR_BANK: &str = "sha256";
 /// Default PCR list (PCR 7 = UEFI Secure Boot state and keys).
 pub const DEFAULT_PCRS: &str = "7";
-/// PBKDF2-HMAC-SHA256 iteration count for PIN derivation.
-pub const PIN_PBKDF2_ITERATIONS: u32 = 10_000;
+/// Legacy PBKDF2-HMAC-SHA256 iteration count for tokens created before `iterations` was stored.
+pub const LEGACY_PIN_PBKDF2_ITERATIONS: u32 = 10_000;
+/// PBKDF2-HMAC-SHA256 iteration count for newly enrolled PIN derivations.
+pub const PIN_PBKDF2_ITERATIONS: u32 = 100_000;
 /// Default TPM2 resource manager device node.
 pub const DEFAULT_TPM_DEVICE: &str = "/dev/tpmrm0";
+
+fn default_legacy_iterations() -> u32 {
+    LEGACY_PIN_PBKDF2_ITERATIONS
+}
 
 /// JSON schema stored inside the LUKS2 token (`cryptsetup token import`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +45,9 @@ pub struct Tpm2Token {
     pub pcrs: Vec<u32>,
     /// Hex-encoded 16-byte salt used for PBKDF2-HMAC-SHA256 PIN derivation.
     pub salt: String,
+    /// PBKDF2-HMAC-SHA256 iteration count (defaults to 10_000 for legacy v1 tokens).
+    #[serde(default = "default_legacy_iterations")]
+    pub iterations: u32,
     /// Base64-encoded TPM2B_PUBLIC blob from `tpm2_create -u`.
     pub tpm2_pub: String,
     /// Base64-encoded TPM2B_PRIVATE blob from `tpm2_create -r`.
@@ -343,6 +352,70 @@ impl Drop for TempWorkDir {
     }
 }
 
+/// Guard for a `0600` temporary secret file that is overwritten with zeros and deleted on drop.
+struct SecretFile {
+    path: PathBuf,
+    len: usize,
+}
+
+impl SecretFile {
+    fn write(path: PathBuf, bytes: &[u8]) -> Result<Self> {
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&path)
+            .with_context(|| format!("failed to create secret file {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to chmod 0600 {}", path.display()))?;
+        }
+        file.write_all(bytes)
+            .with_context(|| format!("failed to write secret file {}", path.display()))?;
+        file.flush()
+            .with_context(|| format!("failed to flush secret file {}", path.display()))?;
+        Ok(Self {
+            path,
+            len: bytes.len(),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SecretFile {
+    fn drop(&mut self) {
+        if self.len > 0
+            && let Ok(mut f) = fs::OpenOptions::new().write(true).open(&self.path)
+        {
+            let zeros = vec![0u8; self.len];
+            let _ = f.write_all(&zeros);
+            let _ = f.flush();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn format_create_auth_arg(auth_file: &Path) -> String {
+    format!("file:{}", auth_file.display())
+}
+
+fn format_unseal_auth_arg(session_file: &Path, auth_file: &Path) -> String {
+    format!(
+        "session:{}+file:{}",
+        session_file.display(),
+        auth_file.display()
+    )
+}
+
 /// Reads the current SHA-256 value of PCR 7 via `tpm2_pcrread`.
 pub fn read_pcr7_sha256() -> Option<String> {
     let out = run_checked("tpm2_pcrread", &["sha256:7"], None).ok()?;
@@ -469,8 +542,16 @@ pub fn seal_secret_to_tpm2(
     let pub_s = seal_pub.to_string_lossy();
     let priv_s = seal_priv.to_string_lossy();
     let pcr_spec = format_pcr_spec(bank, pcrs);
-    let auth_arg = format!("hex:{pin_auth_hex}");
+    let _ = hex_decode(pin_auth_hex).context("invalid PIN auth hex")?;
+    // tpm2-tools parses `file:<path>` as a NUL-terminated password specifier (stripping trailing
+    // '\n' and truncating at 0x00 for raw bytes). Writing `hex:<hex>` preserves all 32 bytes
+    // (including 0x00 and 0x0a), stays out of /proc/<pid>/cmdline, and matches legacy `hex:` tokens.
+    let auth_spec = format!("hex:{pin_auth_hex}");
+    let auth_file = SecretFile::write(work.path().join("pin.auth"), auth_spec.as_bytes())?;
+    let auth_arg = format_create_auth_arg(auth_file.path());
 
+    // Free transient TPM object slots before creating SRK (critical on 3-slot hardware TPMs / swtpm).
+    let _ = run_checked("tpm2_flushcontext", &["-t"], None);
     // Create fast ECC NIST-P256 Storage Root Key (SRK) in owner hierarchy.
     run_checked(
         "tpm2_createprimary",
@@ -552,7 +633,10 @@ pub fn unseal_secret_from_tpm2(
     let pub_s = seal_pub.to_string_lossy();
     let priv_s = seal_priv.to_string_lossy();
     let pcr_spec = format_pcr_spec(bank, pcrs);
-    let unseal_auth = format!("session:{session_s}+hex:{pin_auth_hex}");
+    let _ = hex_decode(pin_auth_hex).context("invalid PIN auth hex")?;
+    let auth_spec = format!("hex:{pin_auth_hex}");
+    let auth_file = SecretFile::write(work.path().join("pin.auth"), auth_spec.as_bytes())?;
+    let unseal_auth = format_unseal_auth_arg(&session, auth_file.path());
 
     let _ = run_checked("tpm2_flushcontext", &["-t"], None);
     run_checked(
@@ -591,24 +675,48 @@ pub fn unseal_secret_from_tpm2(
 }
 
 /// Removes all existing `conchy-tpm2` tokens (and their dedicated keyslots) from a LUKS2 device.
-pub fn wipe_tpm2_tokens(device: &Path) -> Result<usize> {
+///
+/// When `passphrase` is supplied, it is passed via stdin (`--key-file -`) to
+/// `cryptsetup luksKillSlot` so LUKS2 can verify a remaining active keyslot before
+/// deleting the TPM2 keyslot. Errors from keyslot deletion are propagated.
+pub fn wipe_tpm2_tokens(device: &Path, passphrase: Option<&str>) -> Result<usize> {
     let tokens = list_conchy_tokens(device)?;
     let dev_str = device.to_string_lossy();
     let mut removed = 0usize;
     for (token_id, tok) in tokens {
+        for slot in &tok.keyslots {
+            match passphrase {
+                Some(pw) => {
+                    run_checked(
+                        "cryptsetup",
+                        &[
+                            "luksKillSlot",
+                            "--batch-mode",
+                            "--key-file",
+                            "-",
+                            &dev_str,
+                            slot,
+                        ],
+                        Some(pw.as_bytes()),
+                    )
+                    .with_context(|| format!("failed to kill LUKS2 keyslot {slot} on {dev_str}"))?;
+                }
+                None => {
+                    run_checked(
+                        "cryptsetup",
+                        &["luksKillSlot", "--batch-mode", &dev_str, slot],
+                        None,
+                    )
+                    .with_context(|| format!("failed to kill LUKS2 keyslot {slot} on {dev_str}"))?;
+                }
+            }
+        }
         let id_str = token_id.to_string();
         run_checked(
             "cryptsetup",
             &["token", "remove", "--token-id", &id_str, &dev_str],
             None,
         )?;
-        for slot in &tok.keyslots {
-            let _ = run_checked(
-                "cryptsetup",
-                &["luksKillSlot", "--batch-mode", &dev_str, slot],
-                None,
-            );
-        }
         removed += 1;
     }
     Ok(removed)
@@ -620,7 +728,7 @@ pub fn enroll_tpm2_luks(params: &EnrollParams) -> Result<Tpm2Token> {
         bail!("TPM2 PIN cannot be empty");
     }
     if params.wipe_existing {
-        let _ = wipe_tpm2_tokens(&params.device);
+        wipe_tpm2_tokens(&params.device, Some(&params.passphrase))?;
     }
 
     let before_slots = list_luks_keyslots(&params.device)?;
@@ -638,16 +746,17 @@ pub fn enroll_tpm2_luks(params: &EnrollParams) -> Result<Tpm2Token> {
         &pin_auth_hex,
     )?;
 
-    // Add the generated key to a new LUKS2 keyslot via temp key files.
+    // Add the generated key to a new LUKS2 keyslot via 0600 zeroized temp key files.
     let work = TempWorkDir::new("conchy-luks-add")?;
-    let existing_kf = work.path().join("existing.key");
-    let new_kf = work.path().join("new.key");
-    fs::write(&existing_kf, params.passphrase.as_bytes())?;
-    fs::write(&new_kf, random_key_hex.as_bytes())?;
+    let existing_kf = SecretFile::write(
+        work.path().join("existing.key"),
+        params.passphrase.as_bytes(),
+    )?;
+    let new_kf = SecretFile::write(work.path().join("new.key"), random_key_hex.as_bytes())?;
 
     let dev_str = params.device.to_string_lossy();
-    let existing_s = existing_kf.to_string_lossy();
-    let new_s = new_kf.to_string_lossy();
+    let existing_s = existing_kf.path().to_string_lossy();
+    let new_s = new_kf.path().to_string_lossy();
     run_checked(
         "cryptsetup",
         &[
@@ -674,6 +783,7 @@ pub fn enroll_tpm2_luks(params: &EnrollParams) -> Result<Tpm2Token> {
         bank: params.bank.clone(),
         pcrs: params.pcrs.clone(),
         salt: salt_hex,
+        iterations: PIN_PBKDF2_ITERATIONS,
         tpm2_pub: base64_encode(&pub_bytes),
         tpm2_priv: base64_encode(&priv_bytes),
     };
@@ -683,6 +793,9 @@ pub fn enroll_tpm2_luks(params: &EnrollParams) -> Result<Tpm2Token> {
         &["token", "import", &dev_str],
         Some(&token_json),
     )?;
+
+    // Clear deferred first-boot reminder marker written by conchy-install (best-effort).
+    let _ = fs::remove_file("/var/lib/conchy/pending-tpm2-enroll");
 
     Ok(token)
 }
@@ -698,10 +811,14 @@ pub fn unseal_tpm2_luks(params: &UnsealParams) -> Result<Vec<u8>> {
         )
     })?;
 
+    if tok.iterations == 0 {
+        bail!("invalid PBKDF2 iteration count 0 in `{TOKEN_TYPE}` token");
+    }
+
     let salt_bytes = hex_decode(&tok.salt).context("invalid salt in conchy-tpm2 token")?;
     let pub_bytes = base64_decode(&tok.tpm2_pub).context("invalid tpm2_pub in token")?;
     let priv_bytes = base64_decode(&tok.tpm2_priv).context("invalid tpm2_priv in token")?;
-    let pin_auth = derive_pin_auth(params.pin.as_bytes(), &salt_bytes, PIN_PBKDF2_ITERATIONS);
+    let pin_auth = derive_pin_auth(params.pin.as_bytes(), &salt_bytes, tok.iterations);
     let pin_auth_hex = hex_encode(&pin_auth);
 
     let key =
@@ -711,14 +828,64 @@ pub fn unseal_tpm2_luks(params: &UnsealParams) -> Result<Vec<u8>> {
         let dev_str = params.device.to_string_lossy();
         run_checked(
             "cryptsetup",
-            &["open", "--type", "luks2", "--key-file", "-", &dev_str, name],
+            &[
+                "open",
+                "--type",
+                "luks2",
+                "--allow-discards",
+                "--key-file",
+                "-",
+                &dev_str,
+                name,
+            ],
             Some(&key),
         )?;
     }
     Ok(key)
 }
 
+/// RAII guard that disables terminal echo on a TTY file descriptor and restores it on drop.
+#[cfg(unix)]
+struct EchoGuard {
+    fd: std::os::unix::io::RawFd,
+    original: libc::termios,
+}
+
+#[cfg(unix)]
+impl EchoGuard {
+    fn disable_echo(fd: std::os::unix::io::RawFd) -> Option<Self> {
+        // SAFETY: `isatty`, `tcgetattr`, and `tcsetattr` are standard POSIX termios calls
+        // operating on a valid `termios` struct initialized via `mem::zeroed`.
+        unsafe {
+            if libc::isatty(fd) != 1 {
+                return None;
+            }
+            let mut term: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut term) != 0 {
+                return None;
+            }
+            let original = term;
+            term.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(fd, libc::TCSANOW, &term) != 0 {
+                return None;
+            }
+            Some(Self { fd, original })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores the saved termios state on the original TTY file descriptor.
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
 /// Reads a secret from a file, environment variable, or stdin prompt (trimming trailing newlines).
+/// Disables terminal echo when stdin is an interactive TTY and restores it on return or error.
 pub fn read_secret_input(
     file: Option<&Path>,
     env_var: Option<&str>,
@@ -737,10 +904,18 @@ pub fn read_secret_input(
 
     eprint!("{prompt}");
     let _ = io::stderr().flush();
+    #[cfg(unix)]
+    let echo_guard = EchoGuard::disable_echo(libc::STDIN_FILENO);
     let mut line = String::new();
-    io::stdin()
+    let read_res = io::stdin()
         .read_line(&mut line)
-        .context("failed to read secret from stdin")?;
+        .context("failed to read secret from stdin");
+    #[cfg(unix)]
+    if echo_guard.is_some() {
+        drop(echo_guard);
+        eprintln!();
+    }
+    read_res?;
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
@@ -793,11 +968,61 @@ mod tests {
             bank: "sha256".into(),
             pcrs: vec![7],
             salt: "00112233445566778899aabbccddeeff".into(),
+            iterations: PIN_PBKDF2_ITERATIONS,
             tpm2_pub: base64_encode(b"pubdata"),
             tpm2_priv: base64_encode(b"privdata"),
         };
         let json = serde_json::to_string(&tok).unwrap();
+        assert!(json.contains("\"iterations\":100000"));
         let parsed: Tpm2Token = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, tok);
+    }
+
+    #[test]
+    fn legacy_token_json_defaults_iterations_to_10000() {
+        let legacy_json = r#"{
+            "type": "conchy-tpm2",
+            "keyslots": ["1"],
+            "version": 1,
+            "bank": "sha256",
+            "pcrs": [7],
+            "salt": "00112233445566778899aabbccddeeff",
+            "tpm2_pub": "cHViZGF0YQ==",
+            "tpm2_priv": "cHJpdmRhdGE="
+        }"#;
+        let parsed: Tpm2Token = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.iterations, LEGACY_PIN_PBKDF2_ITERATIONS);
+        assert_eq!(parsed.iterations, 10_000);
+    }
+
+    #[test]
+    fn secret_auth_file_uses_0600_mode_hex_specifier_and_cleans_up_on_drop() {
+        let work = TempWorkDir::new("conchy-tpm-auth-test").unwrap();
+        // Deliberately include 0x00 and trailing 0x0a to verify hex: specifier preserves them.
+        let pin_auth_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let auth_spec = format!("hex:{pin_auth_hex}");
+        let auth_path = work.path().join("pin.auth");
+        let session_path = work.path().join("policy.ctx");
+
+        {
+            let secret = SecretFile::write(auth_path.clone(), auth_spec.as_bytes()).unwrap();
+            assert_eq!(fs::read_to_string(secret.path()).unwrap(), auth_spec);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(secret.path()).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+
+            let create_arg = format_create_auth_arg(secret.path());
+            assert!(create_arg.starts_with("file:"));
+            assert!(!create_arg.contains(pin_auth_hex));
+
+            let unseal_arg = format_unseal_auth_arg(&session_path, secret.path());
+            assert!(unseal_arg.contains("+file:"));
+            assert!(!unseal_arg.contains(pin_auth_hex));
+        }
+
+        assert!(!auth_path.exists(), "SecretFile must be removed on drop");
     }
 }
