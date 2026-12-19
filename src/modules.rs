@@ -66,6 +66,7 @@ pub fn run_apply(opts: &ApplyOptions) -> Result<ApplyReport> {
     apply_xbps_repos(&state, opts, &mut report)?;
     apply_charge_limit(&state, opts, &mut report)?;
     apply_sleep_hooks(&state, opts, &mut report)?;
+    apply_pam_fingerprint(&state, opts, &mut report)?;
 
     Ok(report)
 }
@@ -864,4 +865,341 @@ fn apply_sleep_hooks(
         }
     }
     Ok(())
+}
+
+fn has_pam_fprintd(root: &Path) -> bool {
+    [
+        "usr/lib/security/pam_fprintd.so",
+        "lib/security/pam_fprintd.so",
+        "usr/lib64/security/pam_fprintd.so",
+    ]
+    .iter()
+    .any(|rel| root.join(rel).is_file())
+}
+
+fn pam_tokens(line: &str) -> Option<Vec<&str>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens)
+    }
+}
+
+fn is_auth_type(token: &str) -> bool {
+    matches!(token, "auth" | "-auth")
+}
+
+fn is_auth_line(line: &str) -> bool {
+    pam_tokens(line).is_some_and(|t| is_auth_type(t[0]))
+}
+
+fn is_fprintd_line(line: &str) -> bool {
+    pam_tokens(line).is_some_and(|t| {
+        is_auth_type(t[0])
+            && t.iter()
+                .skip(1)
+                .any(|tok| *tok == "pam_fprintd.so" || tok.ends_with("/pam_fprintd.so"))
+    })
+}
+
+fn is_pam_shells_line(line: &str) -> bool {
+    pam_tokens(line).is_some_and(|t| {
+        is_auth_type(t[0])
+            && t.iter()
+                .skip(1)
+                .any(|tok| *tok == "pam_shells.so" || tok.ends_with("/pam_shells.so"))
+    })
+}
+
+fn is_auth_include_system_local_login(line: &str) -> bool {
+    pam_tokens(line).is_some_and(|t| {
+        is_auth_type(t[0])
+            && t.windows(2)
+                .any(|w| w[0] == "include" && w[1] == "system-local-login")
+    })
+}
+
+fn join_pam_lines(lines: &[String], had_trailing_newline: bool) -> String {
+    let mut out = lines.join("\n");
+    if had_trailing_newline || !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// Reconciles `/etc/pam.d/sudo` so `-auth\t\tsufficient\tpam_fprintd.so timeout=<N>`
+/// appears right before the first `auth` rule when enabled, or removes managed
+/// `pam_fprintd.so` rules when disabled.
+pub fn reconcile_pam_sudo(raw: &str, enabled: bool, timeout: u32) -> String {
+    let mut lines: Vec<String> = raw
+        .lines()
+        .filter(|line| !is_fprintd_line(line))
+        .map(str::to_string)
+        .collect();
+
+    if enabled && let Some(first_auth) = lines.iter().position(|line| is_auth_line(line)) {
+        lines.insert(
+            first_auth,
+            format!("-auth\t\tsufficient\tpam_fprintd.so timeout={timeout}"),
+        );
+    }
+
+    join_pam_lines(&lines, raw.ends_with('\n'))
+}
+
+/// Reconciles `/etc/pam.d/greetd` so `auth       required     pam_shells.so` and
+/// `-auth      sufficient   pam_fprintd.so timeout=<N>` appear right before
+/// `auth ... include ... system-local-login` when enabled, or removes managed
+/// `pam_fprintd.so` rules when disabled.
+pub fn reconcile_pam_greetd(raw: &str, enabled: bool, timeout: u32) -> String {
+    let mut lines: Vec<String> = raw
+        .lines()
+        .filter(|line| !is_fprintd_line(line))
+        .map(str::to_string)
+        .collect();
+
+    if enabled {
+        let fprintd_line = format!("-auth      sufficient   pam_fprintd.so timeout={timeout}");
+        if let Some(include_idx) = lines
+            .iter()
+            .position(|line| is_auth_include_system_local_login(line))
+        {
+            let has_shells = lines.iter().any(|line| is_pam_shells_line(line));
+            let mut insert_at = include_idx;
+            if !has_shells {
+                lines.insert(insert_at, "auth       required     pam_shells.so".into());
+                insert_at += 1;
+            }
+            lines.insert(insert_at, fprintd_line);
+        } else if let Some(first_auth) = lines.iter().position(|line| is_auth_line(line)) {
+            lines.insert(first_auth, fprintd_line);
+        }
+    }
+
+    join_pam_lines(&lines, raw.ends_with('\n'))
+}
+
+fn apply_pam_fingerprint(
+    state: &SystemState,
+    opts: &ApplyOptions,
+    report: &mut ApplyReport,
+) -> Result<()> {
+    let Some(fp) = &state.pam_fingerprint else {
+        return Ok(());
+    };
+    if fp.enabled && !has_pam_fprintd(&opts.root) {
+        return Ok(());
+    }
+
+    let sudo_path = opts.root.join("etc/pam.d/sudo");
+    if sudo_path.is_file() {
+        let raw = fs::read_to_string(&sudo_path)
+            .with_context(|| format!("failed to read {}", sudo_path.display()))?;
+        let updated = reconcile_pam_sudo(&raw, fp.enabled, fp.timeout);
+        let summary = if fp.enabled {
+            format!(
+                "ensure pam_fprintd.so (timeout={}) in /etc/pam.d/sudo",
+                fp.timeout
+            )
+        } else {
+            "remove pam_fprintd.so from /etc/pam.d/sudo".into()
+        };
+        write_if_changed(
+            &sudo_path,
+            &updated,
+            "pam-fingerprint",
+            summary,
+            opts.dry_run,
+            report,
+        )?;
+    }
+
+    let greetd_path = opts.root.join("etc/pam.d/greetd");
+    if greetd_path.is_file() {
+        let raw = fs::read_to_string(&greetd_path)
+            .with_context(|| format!("failed to read {}", greetd_path.display()))?;
+        let updated = reconcile_pam_greetd(&raw, fp.enabled, fp.timeout);
+        let summary = if fp.enabled {
+            format!(
+                "ensure pam_fprintd.so (timeout={}) in /etc/pam.d/greetd",
+                fp.timeout
+            )
+        } else {
+            "remove pam_fprintd.so from /etc/pam.d/greetd".into()
+        };
+        write_if_changed(
+            &greetd_path,
+            &updated,
+            "pam-fingerprint",
+            summary,
+            opts.dry_run,
+            report,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ApplyOptions;
+    use tempfile::TempDir;
+
+    const VOID_SUDO_PAM: &str = "\
+#%PAM-1.0
+auth\t\tinclude\t\tsystem-auth
+account\t\tinclude\t\tsystem-auth
+password\tinclude\t\tsystem-auth
+session\t\tinclude\t\tsystem-auth
+";
+
+    const VOID_GREETD_PAM: &str = "\
+#%PAM-1.0
+
+auth       required     pam_securetty.so
+auth       requisite    pam_nologin.so
+auth       include      system-local-login
+account    include      system-local-login
+session    include      system-local-login
+";
+
+    #[test]
+    fn pam_fingerprint_reconciles_void_sudo_and_greetd_idempotently_and_removes_when_disabled() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        // Install pam_fprintd.so and fresh Void PAM files under tempdir root.
+        fs::create_dir_all(root.join("usr/lib/security")).unwrap();
+        fs::write(root.join("usr/lib/security/pam_fprintd.so"), b"elf").unwrap();
+        fs::create_dir_all(root.join("etc/pam.d")).unwrap();
+        fs::write(root.join("etc/pam.d/sudo"), VOID_SUDO_PAM).unwrap();
+        fs::write(root.join("etc/pam.d/greetd"), VOID_GREETD_PAM).unwrap();
+        fs::create_dir_all(root.join("usr/share/conchy/system")).unwrap();
+        fs::create_dir_all(root.join("etc/conchy/system.d")).unwrap();
+        fs::write(
+            root.join("usr/share/conchy/system/10-base.kdl"),
+            "pam-fingerprint enabled=true timeout=10\n",
+        )
+        .unwrap();
+
+        let opts = ApplyOptions::for_root(root.to_path_buf());
+
+        // 1. First apply adds pam_fprintd.so to both sudo and greetd.
+        let rep1 = run_apply(&opts).unwrap();
+        assert_eq!(rep1.changes.len(), 2);
+
+        let sudo = fs::read_to_string(root.join("etc/pam.d/sudo")).unwrap();
+        assert_eq!(
+            sudo,
+            "\
+#%PAM-1.0
+-auth\t\tsufficient\tpam_fprintd.so timeout=10
+auth\t\tinclude\t\tsystem-auth
+account\t\tinclude\t\tsystem-auth
+password\tinclude\t\tsystem-auth
+session\t\tinclude\t\tsystem-auth
+"
+        );
+
+        let greetd = fs::read_to_string(root.join("etc/pam.d/greetd")).unwrap();
+        assert_eq!(
+            greetd,
+            "\
+#%PAM-1.0
+
+auth       required     pam_securetty.so
+auth       requisite    pam_nologin.so
+auth       required     pam_shells.so
+-auth      sufficient   pam_fprintd.so timeout=10
+auth       include      system-local-login
+account    include      system-local-login
+session    include      system-local-login
+"
+        );
+
+        // 2. Second apply is strictly idempotent (0 changes, no duplicates).
+        let rep2 = run_apply(&opts).unwrap();
+        assert!(
+            rep2.is_clean(),
+            "expected 0 changes on second apply, got: {:?}",
+            rep2.changes
+        );
+
+        // 3. Updating timeout updates in-place without duplicating.
+        fs::write(
+            root.join("etc/conchy/system.d/99-timeout.kdl"),
+            "pam-fingerprint timeout=20\n",
+        )
+        .unwrap();
+        let rep3 = run_apply(&opts).unwrap();
+        assert_eq!(rep3.changes.len(), 2);
+        let sudo_t20 = fs::read_to_string(root.join("etc/pam.d/sudo")).unwrap();
+        assert_eq!(sudo_t20.matches("pam_fprintd.so").count(), 1);
+        assert!(sudo_t20.contains("-auth\t\tsufficient\tpam_fprintd.so timeout=20"));
+        let greetd_t20 = fs::read_to_string(root.join("etc/pam.d/greetd")).unwrap();
+        assert_eq!(greetd_t20.matches("pam_fprintd.so").count(), 1);
+        assert_eq!(greetd_t20.matches("pam_shells.so").count(), 1);
+        assert!(greetd_t20.contains("-auth      sufficient   pam_fprintd.so timeout=20"));
+
+        // 4. Disabling via enabled=false cleanly removes pam_fprintd.so lines.
+        fs::write(
+            root.join("etc/conchy/system.d/99-timeout.kdl"),
+            "pam-fingerprint enabled=false\n",
+        )
+        .unwrap();
+        let rep4 = run_apply(&opts).unwrap();
+        assert_eq!(rep4.changes.len(), 2);
+        let sudo_off = fs::read_to_string(root.join("etc/pam.d/sudo")).unwrap();
+        assert_eq!(sudo_off, VOID_SUDO_PAM);
+        let greetd_off = fs::read_to_string(root.join("etc/pam.d/greetd")).unwrap();
+        assert!(!greetd_off.contains("pam_fprintd.so"));
+        assert!(greetd_off.contains("auth       include      system-local-login"));
+
+        // 5. Re-applying while disabled is also idempotent.
+        let rep5 = run_apply(&opts).unwrap();
+        assert!(rep5.is_clean());
+    }
+
+    #[test]
+    fn pam_fingerprint_skips_missing_module_and_missing_pam_files() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("etc/pam.d")).unwrap();
+        fs::write(root.join("etc/pam.d/sudo"), VOID_SUDO_PAM).unwrap();
+        fs::create_dir_all(root.join("usr/share/conchy/system")).unwrap();
+        fs::write(
+            root.join("usr/share/conchy/system/10-base.kdl"),
+            "pam-fingerprint enabled=true timeout=10\n",
+        )
+        .unwrap();
+
+        let opts = ApplyOptions::for_root(root.to_path_buf());
+
+        // Without pam_fprintd.so installed, nothing is touched.
+        let rep1 = run_apply(&opts).unwrap();
+        assert!(rep1.is_clean());
+        assert_eq!(
+            fs::read_to_string(root.join("etc/pam.d/sudo")).unwrap(),
+            VOID_SUDO_PAM
+        );
+
+        // With pam_fprintd.so installed, only existing /etc/pam.d/sudo is touched;
+        // missing /etc/pam.d/greetd is NOT created.
+        fs::create_dir_all(root.join("usr/lib/security")).unwrap();
+        fs::write(root.join("usr/lib/security/pam_fprintd.so"), b"elf").unwrap();
+        let rep2 = run_apply(&opts).unwrap();
+        assert_eq!(rep2.changes.len(), 1);
+        assert!(
+            fs::read_to_string(root.join("etc/pam.d/sudo"))
+                .unwrap()
+                .contains("pam_fprintd.so timeout=10")
+        );
+        assert!(!root.join("etc/pam.d/greetd").exists());
+    }
 }

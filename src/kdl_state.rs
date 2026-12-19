@@ -40,6 +40,15 @@ pub struct SystemState {
     pub charge_limit: Option<ChargeLimit>,
     /// Sleep hook scripts installed under `/etc/elogind/system-sleep/<name>`.
     pub sleep_hooks: BTreeMap<String, SleepHook>,
+    /// Declarative PAM fingerprint authentication settings (`/etc/pam.d/sudo`, `/etc/pam.d/greetd`).
+    pub pam_fingerprint: Option<PamFingerprintState>,
+}
+
+/// Desired PAM fingerprint authentication configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PamFingerprintState {
+    pub enabled: bool,
+    pub timeout: u32,
 }
 
 /// Desired `/etc/elogind/system-sleep/<name>` hook script.
@@ -169,6 +178,7 @@ fn apply_doc(state: &mut SystemState, doc: &KdlDocument, base_dir: Option<&Path>
             "xbps-repo" => parse_xbps_repo(state, node)?,
             "charge-limit" => parse_charge_limit(state, node)?,
             "sleep-hook" => parse_sleep_hook(state, node, base_dir)?,
+            "pam-fingerprint" => parse_pam_fingerprint(state, node)?,
             "device-match" => {}
             other => bail!("unknown top-level system directive '{other}'"),
         }
@@ -525,5 +535,21 @@ fn parse_sleep_hook(
             present: true,
         },
     );
+    Ok(())
+}
+
+fn parse_pam_fingerprint(state: &mut SystemState, node: &KdlNode) -> Result<()> {
+    let prev = state.pam_fingerprint.clone();
+    let enabled = prop_bool(node, "enabled")
+        .or_else(|| prev.as_ref().map(|p| p.enabled))
+        .unwrap_or(true);
+    let timeout = match node.get("timeout").and_then(|e| e.value().as_i64()) {
+        Some(t) => u32::try_from(t)
+            .ok()
+            .filter(|&v| v > 0)
+            .context("pam-fingerprint timeout must be a positive integer")?,
+        None => prev.as_ref().map(|p| p.timeout).unwrap_or(10),
+    };
+    state.pam_fingerprint = Some(PamFingerprintState { enabled, timeout });
     Ok(())
 }

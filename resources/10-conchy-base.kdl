@@ -9,3 +9,5 @@ service "NetworkManager" enabled=true
 service "chronyd" enabled=true
 
 xbps-repo "10-conchy" url="https://conchy-os.github.io/conchy-packages/x86_64"
+
+pam-fingerprint enabled=true timeout=10
