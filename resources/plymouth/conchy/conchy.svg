@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 112" width="160" height="112" fill="#fff">
+  <title>Conchy</title>
+  <path d="M3 19Q2 16 6 16L20 14Q13 19 11 30Z"/>
+  <path d="M15 35Q17 11 43 10Q29 19 25 48Q19 44 15 35Z"/>
+  <path d="M30 54Q36 0 73 6Q53 16 44 71Q36 65 30 54Z"/>
+  <path d="M49 75C59 15 78 -5 112 18C80 19 82 73 49 75Z"/>
+  <path fill-rule="evenodd" d="M56 82C88 75 84 25 117 25Q141 25 157 60C131 64 126 107 93 107Q74 105 56 82ZM87 98C119 102 125 64 149 58C124 44 95 60 87 98Z"/>
+</svg>
