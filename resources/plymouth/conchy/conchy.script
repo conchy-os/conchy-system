@@ -1,21 +1,15 @@
 # Conchy OS graphical boot and encrypted-drive unlock.
 # Plymouth owns the password entry; this theme receives only its masked length.
 
-Window.SetBackgroundTopColor(0.035, 0.058, 0.085);
-Window.SetBackgroundBottomColor(0.051, 0.104, 0.120);
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
 
-brand.sprite = Sprite();
-lock.sprite = Sprite();
-heading.sprite = Sprite();
+
 prompt.sprite = Sprite();
 field.sprite = Sprite();
 hint.sprite = Sprite();
 message.sprite = Sprite();
 question.sprite = Sprite();
-progress.sprite = Sprite();
-field_original = Image("field.png");
-lock_original = Image("lock.png");
-dot_original = Image("dot.png");
 
 state = "normal";
 password_prompt = "Enter disk passphrase";
@@ -50,16 +44,16 @@ fun layout() {
     global.height = Window.GetHeight();
     global.origin_x = Window.GetX();
     global.origin_y = Window.GetY();
-    global.center_y = origin_y + height / 2;
+    global.center_y = origin_y + height * 0.73;
     global.scale = width / 1440;
     if (height / 900 < scale) global.scale = height / 900;
     if (scale < 0.33) global.scale = 0.33;
     if (scale > 2.5) global.scale = 2.5;
-    global.field_width = Math.Int(640 * scale);
-    global.field_height = Math.Int(73 * scale);
-    global.dot_size = Math.Int(18 * scale);
-    global.dot_gap = Math.Int(11 * scale);
-    global.dot_image = dot_original.Scale(dot_size, dot_size);
+    global.field_width = Math.Int(396 * scale);
+    global.field_height = Math.Int(2 * scale) + 1;
+    global.dot_size = Math.Int(12 * scale);
+    global.dot_gap = Math.Int(12 * scale);
+    global.dot_image = label("●", 12, 0, 1, 1, 1);
     global.max_label_width = Math.Int(width * 0.86);
 }
 
@@ -70,8 +64,8 @@ fun mask_dots() {
     for (local.i = 0; i < 18; i++) {
         if (!dots[i]) global.dots[i] = Sprite();
         dots[i].SetImage(dot_image);
-        dots[i].SetPosition(first + i * (dot_size + dot_gap),
-                            center_y + 55 * scale - dot_size / 2, 20);
+        dots[i].SetPosition(first + i * (dot_size + dot_gap) + (dot_size - dot_image.GetWidth()) / 2,
+                            center_y + 55 * scale - dot_image.GetHeight() / 2, 20);
         if (state == "password" && i < count) dots[i].SetOpacity(1);
         else dots[i].SetOpacity(0);
     }
@@ -79,43 +73,29 @@ fun mask_dots() {
 
 fun redraw() {
     layout();
-    local.brand_y = center_y - 192 * scale;
-    if (state == "normal") brand_y = center_y - 24 * scale;
-    center(brand.sprite, label("CONCHY OS", 24, 1, 0.62, 0.87, 0.83), brand_y, 10);
-
-    lock.sprite.SetOpacity(0);
-    heading.sprite.SetOpacity(0);
     prompt.sprite.SetOpacity(0);
     field.sprite.SetOpacity(0);
     hint.sprite.SetOpacity(0);
     question.sprite.SetOpacity(0);
-    progress.sprite.SetOpacity(0);
 
     if (state == "password" || state == "question") {
-        local.lock_size = Math.Int(72 * scale);
-        center(lock.sprite, lock_original.Scale(lock_size, lock_size), center_y - 124 * scale, 10);
-        center(heading.sprite, fit_label("Unlock your drive", 34, 1, 0.94, 0.96, 0.98, max_label_width),
-               center_y - 54 * scale, 10);
         local.text = password_prompt;
         if (state == "question") text = question_prompt;
-        center(prompt.sprite, fit_label(text, 17, 0, 0.67, 0.75, 0.78, max_label_width),
+        center(prompt.sprite, fit_label(text, 13, 0, 0.84, 0.84, 0.84, max_label_width),
                center_y - 6 * scale, 10);
-        center(field.sprite, field_original.Scale(field_width, field_height), center_y + 55 * scale, 10);
+        center(field.sprite, label("█", 16, 0, 0.78, 0.78, 0.78).Scale(field_width, field_height), center_y + 80 * scale, 10);
         if (state == "question") {
-            center(question.sprite, fit_label(question_answer, 20, 0, 0.92, 0.96, 0.98, field_width - 30 * scale),
+            center(question.sprite, fit_label(question_answer, 20, 0, 1, 1, 1, field_width - 30 * scale),
                    center_y + 55 * scale, 20);
         }
-        center(hint.sprite, label("Press Enter to continue", 14, 0, 0.50, 0.61, 0.66),
-               center_y + 111 * scale, 10);
-    } else {
-        center(progress.sprite, label("Starting up", 16, 0, 0.52, 0.66, 0.69),
-               center_y + 20 * scale, 10);
+        center(hint.sprite, label("Press Enter to continue", 12, 0, 0.64, 0.64, 0.64),
+               center_y + 112 * scale, 10);
     }
     mask_dots();
     message.sprite.SetOpacity(0);
     if (boot_message != "") {
-        center(message.sprite, fit_label(boot_message, 15, 0, 0.82, 0.89, 0.90, max_label_width),
-               center_y + 157 * scale, 30);
+        center(message.sprite, fit_label(boot_message, 15, 0, 0.92, 0.92, 0.92, max_label_width),
+               center_y + 149 * scale, 30);
     }
 }
 
