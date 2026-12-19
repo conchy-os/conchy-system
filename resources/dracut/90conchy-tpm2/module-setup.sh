@@ -23,6 +23,7 @@ install() {
         conchy-system \
         cryptsetup \
         stty \
+        dd \
         blkid \
         grep \
         tpm2_createprimary \
@@ -32,6 +33,14 @@ install() {
         tpm2_policyauthvalue \
         tpm2_unseal \
         tpm2_flushcontext
+
+    # Optional larger console font for HiDPI Linux VTs. Serial consoles remain
+    # plain and the hook restores the original font before boot continues.
+    local font=/usr/share/kbd/consolefonts/latarcyrheb-sun32.psfu.gz
+    if [[ -f $font ]]; then
+        inst_multiple -o setfont gzip
+        inst_simple "$font"
+    fi
 
     # tpm2-tools dlopen()s libtss2-tcti-device.so.0 at runtime via libtss2-tctildr.
     inst_libdir_file \
