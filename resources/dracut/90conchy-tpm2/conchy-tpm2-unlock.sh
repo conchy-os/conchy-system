@@ -53,6 +53,11 @@ fi
     vt_device=""
     umask 077
 
+    boot_mark() {
+        [ -w /dev/kmsg ] || return 0
+        printf '<6>conchy-tpm2: %s\n' "$1" >/dev/kmsg 2>/dev/null || :
+    }
+
     restore_tty() {
         stty "$original_tty" <&3 2>/dev/null || :
     }
@@ -200,6 +205,7 @@ fi
     attempt=1
     while [ "$attempt" -le 3 ]; do
         pin=""
+        boot_mark 'PIN prompt ready'
         if [ "$tty_mode" = tui ]; then
             read_pin_tui || pin=""
         else
@@ -212,6 +218,7 @@ fi
             exit 0
         fi
 
+        boot_mark 'PIN entered; attempting TPM2 unseal'
         if [ "$tty_mode" = tui ]; then
             card_row 6 '1;36' 'Unlocking disk...'
             move_to "$((top + 13))" 1
@@ -221,6 +228,7 @@ fi
             --pin-env CONCHY_TPM2_PIN \
             --unlock-name "$luks_name" >&3 2>&1; then
             unset pin
+            boot_mark 'Encrypted volume unlocked'
             finish_screen
             printf 'conchy-tpm2: unlocked %s via TPM2+PIN.\n' "$luks_name" >&3
             exit 0
