@@ -5,6 +5,8 @@ Window.SetBackgroundTopColor(0, 0, 0);
 Window.SetBackgroundBottomColor(0, 0, 0);
 
 
+mark.sprite = Sprite();
+mark.image = Image("conchy.png");
 prompt.sprite = Sprite();
 field.sprite = Sprite();
 hint.sprite = Sprite();
@@ -73,6 +75,9 @@ fun mask_dots() {
 
 fun redraw() {
     layout();
+    local.mark_width = Math.Int(108 * scale);
+    center(mark.sprite, mark.image.Scale(mark_width, Math.Int(mark_width * 0.7)),
+           origin_y + height * 0.5, 5);
     prompt.sprite.SetOpacity(0);
     field.sprite.SetOpacity(0);
     hint.sprite.SetOpacity(0);
