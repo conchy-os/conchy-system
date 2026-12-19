@@ -47,7 +47,7 @@ fi
     # rd.debug may enable shell tracing. Never trace PIN bytes or the unlock command.
     set +x
     exec 3<>/dev/console || exit 0
-    original_tty=$(stty -g <&3 2>/dev/null) || exit 0
+    original_tty=""
     tty_mode=plain
     old_font=""
     vt_device=""
@@ -59,7 +59,14 @@ fi
     }
 
     restore_tty() {
+        [ -n "$original_tty" ] || return 0
         stty "$original_tty" <&3 2>/dev/null || :
+    }
+
+    stop_plymouth() {
+        if command -v plymouth >/dev/null 2>&1 && plymouth --ping >/dev/null 2>&1; then
+            plymouth quit >/dev/null 2>&1 || :
+        fi
     }
 
     restore_font() {
@@ -80,10 +87,16 @@ fi
     }
 
     trap finish_screen 0
-    trap 'exit 0' HUP INT TERM
+    trap 'if [ "$tty_mode" = plymouth ]; then stop_plymouth; fi; exit 0' HUP INT TERM
 
     console_size() {
-        size=$(stty size <&3 2>/dev/null) || return 1
+        size=""
+        # /dev/console may retain stale geometry after a font change. Query
+        # the concrete VT as well, using the console fd only as a fallback.
+        if [ -n "$vt_device" ] && [ -c "$vt_device" ]; then
+            size=$(stty size <"$vt_device" 2>/dev/null) || size=""
+        fi
+        [ -n "$size" ] || size=$(stty size <&3 2>/dev/null) || return 1
         rows=${size%% *}
         cols=${size#* }
         case "$rows" in ''|*[!0-9]*) return 1 ;; esac
@@ -91,31 +104,55 @@ fi
         [ "$rows" -ge 18 ] && [ "$cols" -ge 58 ]
     }
 
-    # An actual Linux VT can support cursor positioning and a larger font.
-    # Keep the original line prompt on serial/mixed consoles or small screens.
+    prepare_console() {
+        tty_mode=plain
+        original_tty=$(stty -g <&3 2>/dev/null) || return 1
+        # An actual Linux VT can support cursor positioning and a larger font.
+        # Keep the original line prompt on serial/mixed consoles or small screens.
+        case "$active_console" in
+            tty[0-9]|tty[1-9][0-9])
+                vt_device="/dev/$active_console"
+                if [ "$active_console" = tty0 ]; then
+                    current_vt=$(cat /sys/class/tty/tty0/active 2>/dev/null) || current_vt=""
+                    case "$current_vt" in
+                        tty[0-9]|tty[1-9][0-9]) vt_device="/dev/$current_vt" ;;
+                    esac
+                fi
+                if console_size && command -v dd >/dev/null 2>&1; then
+                    tty_mode=tui
+                    font=/usr/share/kbd/consolefonts/latarcyrheb-sun32.psfu.gz
+                    # Preserve the font and Unicode map before changing anything.
+                    if [ "$rows" -ge 40 ] && [ "$cols" -ge 120 ] && [ -r "$font" ] &&
+                        command -v setfont >/dev/null 2>&1; then
+                        old_font=/run/conchy-tpm2-original-font.psfu
+                        if ! setfont -C "$vt_device" -O "$old_font" "$font" 2>/dev/null; then
+                            restore_font
+                        fi
+                        if ! console_size; then
+                            restore_font
+                            console_size || tty_mode=plain
+                        fi
+                    fi
+                fi
+                ;;
+        esac
+        return 0
+    }
+
     active_console=$(cat /sys/class/tty/console/active 2>/dev/null) || active_console=""
     case "$active_console" in
         tty[0-9]|tty[1-9][0-9])
-            if console_size && command -v dd >/dev/null 2>&1; then
-                tty_mode=tui
-                vt_device="/dev/$active_console"
-                font=/usr/share/kbd/consolefonts/latarcyrheb-sun32.psfu.gz
-                # The 16x32 console font makes the form readable on HiDPI displays.
-                # Preserve the font and Unicode map before changing anything.
-                if [ "$rows" -ge 40 ] && [ "$cols" -ge 120 ] && [ -r "$font" ] &&
-                    command -v setfont >/dev/null 2>&1; then
-                    old_font=/run/conchy-tpm2-original-font.psfu
-                    if ! setfont -C "$vt_device" -O "$old_font" "$font" 2>/dev/null; then
-                        restore_font
-                    fi
-                    if ! console_size; then
-                        restore_font
-                        console_size || tty_mode=plain
-                    fi
-                fi
+            if command -v plymouth >/dev/null 2>&1 &&
+                plymouth --ping >/dev/null 2>&1 && plymouth --has-active-vt >/dev/null 2>&1; then
+                tty_mode=plymouth
             fi
             ;;
     esac
+    if [ "$tty_mode" != plymouth ]; then
+        # A daemon on a mixed/serial console must not compete for PIN input.
+        stop_plymouth
+        prepare_console || exit 0
+    fi
 
     move_to() { printf '\033[%s;%sH' "$1" "$2" >&3; }
 
@@ -202,13 +239,29 @@ fi
         printf '\n' >&3
     }
 
+    read_pin_plymouth() {
+        prompt="TPM2 PIN | Attempt $attempt/3 | Empty PIN for recovery"
+        if [ "$attempt" -gt 1 ]; then
+            prompt="Unlock failed. Retry $attempt/3 | Empty PIN for recovery"
+        fi
+        # Without --command the Plymouth client returns the secret on stdout.
+        # Capture it directly; neither the theme nor the console gets its bytes.
+        pin=$(plymouth ask-for-password --prompt="$prompt" 2>/dev/null)
+    }
+
     attempt=1
     while [ "$attempt" -le 3 ]; do
         pin=""
         boot_mark 'PIN prompt ready'
+        if [ "$tty_mode" = plymouth ] && ! read_pin_plymouth; then
+            # Renderer/daemon failure should never make the disk unbootable.
+            pin=""
+            stop_plymouth
+            prepare_console || exit 0
+        fi
         if [ "$tty_mode" = tui ]; then
             read_pin_tui || pin=""
-        else
+        elif [ "$tty_mode" != plymouth ]; then
             read_pin_plain || pin=""
         fi
 
@@ -222,6 +275,8 @@ fi
         if [ "$tty_mode" = tui ]; then
             card_row 6 '1;36' 'Unlocking disk...'
             move_to "$((top + 13))" 1
+        elif [ "$tty_mode" = plymouth ]; then
+            plymouth display-message --text='Unlocking disk...' >/dev/null 2>&1 || :
         fi
         if CONCHY_TPM2_PIN="$pin" conchy-system tpm unseal \
             --device "$luks_dev" \
@@ -235,6 +290,9 @@ fi
         fi
 
         unset pin
+        if [ "$tty_mode" = plymouth ]; then
+            plymouth hide-message --text='Unlocking disk...' >/dev/null 2>&1 || :
+        fi
         printf 'conchy-tpm2: unlock failed (attempt %s/3).\n' "$attempt" >&3
         attempt=$((attempt + 1))
     done
