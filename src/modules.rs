@@ -566,14 +566,27 @@ fn apply_kernel_cmdline(
         let conf_raw = fs::read_to_string(&conf_path)
             .with_context(|| format!("failed to read {}", conf_path.display()))?;
         let patched = patch_limine_conf(&conf_raw, &state.kernel_cmdline);
-        write_if_changed(
-            &conf_path,
-            &patched,
-            "kernel-cmdline",
-            format!("sync kernel cmdline in {}", conf_path.display()),
-            opts.dry_run,
-            report,
-        )?;
+        if conf_raw != patched {
+            let secure_boot = crate::secureboot::load_config(&opts.root);
+            if secure_boot.enabled && !opts.dry_run {
+                crate::secureboot::update_limine_config(&opts.root, &conf_path, &patched)?;
+                report.changes.push(ChangeRecord {
+                    module: "kernel-cmdline".into(),
+                    target: conf_path.display().to_string(),
+                    summary: "sync kernel cmdline and Secure Boot configuration checksum".into(),
+                    applied: true,
+                });
+            } else {
+                write_if_changed(
+                    &conf_path,
+                    &patched,
+                    "kernel-cmdline",
+                    format!("sync kernel cmdline in {}", conf_path.display()),
+                    opts.dry_run,
+                    report,
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -645,15 +658,20 @@ pub fn patch_limine_conf(raw: &str, params: &BTreeMap<String, KernelParam>) -> S
 fn reconcile_cmdline_tokens(existing: &str, params: &BTreeMap<String, KernelParam>) -> String {
     let mut tokens: Vec<String> = existing.split_whitespace().map(str::to_string).collect();
     for param in params.values() {
+        let first = tokens.iter().position(|tok| {
+            let tok_key = tok.split_once('=').map(|(k, _)| k).unwrap_or(tok);
+            tok_key == param.key
+        });
         tokens.retain(|tok| {
             let tok_key = tok.split_once('=').map(|(k, _)| k).unwrap_or(tok);
             tok_key != param.key
         });
         if param.present {
-            tokens.push(match &param.value {
+            let token = match &param.value {
                 Some(v) => format!("{}={}", param.key, v),
                 None => param.key.clone(),
-            });
+            };
+            tokens.insert(first.unwrap_or(tokens.len()).min(tokens.len()), token);
         }
     }
     tokens.join(" ")

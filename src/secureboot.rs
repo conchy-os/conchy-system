@@ -167,6 +167,117 @@ pub fn discover_limine_efis(esp: &Path) -> Vec<PathBuf> {
     candidates.into_iter().filter(|p| p.is_file()).collect()
 }
 
+/// Update kernel parameters without invalidating the checksum embedded in Limine.
+/// A fresh installation has no signing keys yet and will sign after setup.
+pub fn update_limine_config(root: &Path, path: &Path, content: &str) -> Result<()> {
+    if !sbctl_keys_present(root) {
+        let current = fs::read_to_string(path)?;
+        let contains_hash = current.lines().any(|line| {
+            line.rsplit_once('#').is_some_and(|(_, hash)| {
+                hash.len() == 128 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        });
+        if contains_hash {
+            bail!(
+                "Secure Boot signing keys are missing; leaving the existing Limine configuration intact"
+            );
+        }
+        fs::write(path, content)?;
+        return Ok(());
+    }
+    if root.canonicalize()? != Path::new("/") {
+        bail!(
+            "Run conchy-system apply inside the target root to update its signed Limine configuration"
+        );
+    }
+    let cfg = load_config(root);
+    let esp = root.join(cfg.esp.strip_prefix("/").unwrap_or(&cfg.esp));
+    let stock = root.join("usr/share/limine/BOOTX64.EFI");
+    if !stock.is_file() {
+        bail!("The stock Limine EFI executable is missing; leaving the existing boot files intact");
+    }
+
+    replace_signed_limine_files(&esp, path, content, |config, staged| {
+        let digest = run_checked("b2sum", &[&config.to_string_lossy()])?;
+        let hash = digest
+            .split_whitespace()
+            .next()
+            .context("missing Limine configuration checksum")?;
+        if hash.len() != 128 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("Invalid BLAKE2b-512 configuration checksum");
+        }
+        for image in staged {
+            fs::copy(&stock, image)?;
+            let image_path = image.to_string_lossy();
+            run_checked("limine", &["enroll-config", &image_path, hash])?;
+            run_checked("sbctl", &["sign", &image_path])?;
+            if !fs::read(image)?
+                .windows(hash.len())
+                .any(|window| window == hash.as_bytes())
+            {
+                bail!(
+                    "The signed Limine executable does not contain the new configuration checksum"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Stage every replacement on the ESP before publishing. Retain the original
+/// config and EFI binaries until all renames succeed so ordinary I/O or signing
+/// failures cannot leave the config and bootloader out of sync.
+fn replace_signed_limine_files(
+    esp: &Path,
+    config: &Path,
+    content: &str,
+    sign: impl FnOnce(&Path, &[PathBuf]) -> Result<()>,
+) -> Result<()> {
+    let images = discover_limine_efis(esp);
+    if images.is_empty() {
+        bail!(
+            "No installed Limine EFI executable found under {}",
+            esp.display()
+        );
+    }
+    let work = tempfile::Builder::new()
+        .prefix(".conchy-config-")
+        .tempdir_in(esp)?;
+    let staged_config = work.path().join("limine.conf.new");
+    fs::write(&staged_config, content)?;
+    let staged_images: Vec<_> = (0..images.len())
+        .map(|index| work.path().join(format!("new-{index}.efi")))
+        .collect();
+    sign(&staged_config, &staged_images)?;
+
+    let mut files: Vec<_> = images.into_iter().zip(staged_images).collect();
+    files.push((config.to_path_buf(), staged_config));
+    let mut backups = Vec::new();
+    for (index, (target, staged)) in files.iter().enumerate() {
+        let backup = work.path().join(format!("previous-{index}"));
+        fs::copy(target, &backup)?;
+        fs::File::open(&backup)?.sync_all()?;
+        fs::File::open(staged)?.sync_all()?;
+        backups.push(backup);
+    }
+
+    for (index, (target, staged)) in files.iter().enumerate() {
+        if let Err(error) = fs::rename(staged, target) {
+            for ((target, _), backup) in files[..index].iter().zip(&backups) {
+                if let Err(restore_error) = fs::rename(backup, target) {
+                    let retained = work.keep();
+                    bail!(
+                        "Failed to update and restore Limine: {error}; {restore_error}; backup at {}",
+                        retained.display()
+                    );
+                }
+            }
+            return Err(error).context("publishing signed Limine configuration");
+        }
+    }
+    Ok(())
+}
+
 /// Returns current UEFI Secure Boot and Conchy configuration status.
 pub fn secureboot_status(root: &Path, esp_override: Option<&Path>) -> SecureBootStatus {
     let cfg = load_config(root);
@@ -303,6 +414,39 @@ pub fn sign_limine_boot(esp: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn signed_config_updates_only_after_all_images_are_prepared() {
+        let tmp = TempDir::new().unwrap();
+        let esp = tmp.path();
+        let config = esp.join("limine.conf");
+        fs::write(&config, "old config").unwrap();
+        for dir in ["EFI/BOOT", "EFI/limine"] {
+            fs::create_dir_all(esp.join(dir)).unwrap();
+            fs::write(esp.join(dir).join("BOOTX64.EFI"), "old EFI").unwrap();
+        }
+        let err = replace_signed_limine_files(esp, &config, "new config", |_, paths| {
+            fs::write(&paths[0], "new EFI")?;
+            bail!("second image signing failed");
+        });
+        assert!(err.is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), "old config");
+        for image in discover_limine_efis(esp) {
+            assert_eq!(fs::read_to_string(image).unwrap(), "old EFI");
+        }
+        replace_signed_limine_files(esp, &config, "new config", |staged, paths| {
+            assert_eq!(fs::read_to_string(staged)?, "new config");
+            for path in paths {
+                fs::write(path, "new EFI")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(config).unwrap(), "new config");
+        for image in discover_limine_efis(esp) {
+            assert_eq!(fs::read_to_string(image).unwrap(), "new EFI");
+        }
+    }
 
     #[test]
     fn config_roundtrip_works() {
