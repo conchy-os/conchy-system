@@ -8,6 +8,6 @@ user-groups "_greeter" add="video,input,_seatd"
 
 greetd {
     vt 7
-    default-command "conchy-wm --greeter -- conchy-greet"
+    default-command "env RUST_LOG=error conchy-wm --greeter -- conchy-greet"
     default-user "_greeter"
 }

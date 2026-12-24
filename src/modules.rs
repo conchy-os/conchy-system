@@ -971,7 +971,7 @@ pub fn reconcile_pam_sudo(raw: &str, enabled: bool, timeout: u32) -> String {
 }
 
 /// Reconciles `/etc/pam.d/greetd` so `auth       required     pam_shells.so` and
-/// `-auth      sufficient   pam_fprintd.so timeout=<N>` appear right before
+/// `-auth      sufficient   pam_fprintd.so max-tries=1 timeout=<N>` appear right before
 /// `auth ... include ... system-local-login` when enabled, or removes managed
 /// `pam_fprintd.so` rules when disabled.
 pub fn reconcile_pam_greetd(raw: &str, enabled: bool, timeout: u32) -> String {
@@ -982,7 +982,7 @@ pub fn reconcile_pam_greetd(raw: &str, enabled: bool, timeout: u32) -> String {
         .collect();
 
     if enabled {
-        let fprintd_line = format!("-auth      sufficient   pam_fprintd.so timeout={timeout}");
+        let fprintd_line = format!("-auth      sufficient   pam_fprintd.so max-tries=1 timeout={timeout}");
         if let Some(include_idx) = lines
             .iter()
             .position(|line| is_auth_include_system_local_login(line))
@@ -1134,7 +1134,7 @@ session\t\tinclude\t\tsystem-auth
 auth       required     pam_securetty.so
 auth       requisite    pam_nologin.so
 auth       required     pam_shells.so
--auth      sufficient   pam_fprintd.so timeout=10
+-auth      sufficient   pam_fprintd.so max-tries=1 timeout=10
 auth       include      system-local-login
 account    include      system-local-login
 session    include      system-local-login
@@ -1163,7 +1163,7 @@ session    include      system-local-login
         let greetd_t20 = fs::read_to_string(root.join("etc/pam.d/greetd")).unwrap();
         assert_eq!(greetd_t20.matches("pam_fprintd.so").count(), 1);
         assert_eq!(greetd_t20.matches("pam_shells.so").count(), 1);
-        assert!(greetd_t20.contains("-auth      sufficient   pam_fprintd.so timeout=20"));
+        assert!(greetd_t20.contains("-auth      sufficient   pam_fprintd.so max-tries=1 timeout=20"));
 
         // 4. Disabling via enabled=false cleanly removes pam_fprintd.so lines.
         fs::write(
